@@ -9,9 +9,7 @@
 #   - wifi-device: wapp=1 or bandsteering=1
 #   - wifi-iface:  steeringthresold < 0
 #
-# 802.11r is deliberately not a trigger: it is mapped to the driver's FtSupport
-# by mtwifi_cfg and never goes through wapp, so starting the daemon for it would
-# only add a process and flip the radios into MAP mode for nothing.
+#   - enabled AP wifi-iface: ieee80211r=1 (wapp carries FT key exchanges)
 #
 # The script is idempotent: a state file records the interfaces wapp was
 # started for, and a repeated hotplug event for an unchanged configuration
@@ -20,6 +18,7 @@
 
 LOG_TAG="wapp"
 STATE_FILE="/var/run/wapp.state"
+LOCK="/var/run/startwapp.flock"
 
 log_i() {
     logger -t "$LOG_TAG" "INFO: $*"
@@ -43,7 +42,7 @@ run_cmd() {
 
 run_bg() {
     log_i "exec(bg): $*"
-    "$@" >/dev/null 2>&1 &
+    "$@" 9>&- >/dev/null 2>&1 &
     log_i "started pid=$!: $*"
 }
 
@@ -67,13 +66,56 @@ dev_band() {
     esac
 }
 
-log_i "startwapp.sh start"
+# Match socket inodes to wapp so unrelated listeners cannot satisfy the check.
+ft_ready() {
+    local bridge_index pid fd socket inodes=""
+    bridge_index="$(cat /sys/class/net/br-lan/ifindex 2>/dev/null)" || return 1
+    [ -n "$bridge_index" ] || return 1
+
+    for pid in $(pidof wapp); do
+        for fd in /proc/"$pid"/fd/*; do
+            socket="$(readlink "$fd" 2>/dev/null)" || continue
+            case "$socket" in
+                socket:\[*\])
+                    socket=${socket#socket:\[}
+                    inodes="$inodes ${socket%\]}"
+                    ;;
+            esac
+        done
+    done
+    [ -n "$inodes" ] || return 1
+
+    awk -v bridge="$bridge_index" -v inodes="$inodes" '
+        BEGIN {
+            count = split(inodes, list, " ")
+            for (i = 1; i <= count; i++) owned[list[i]] = 1
+        }
+        FILENAME == "/proc/net/packet" && tolower($4) == "eeee" &&
+            $5 == bridge && $6 == 1 && ($9 in owned) { packet = 1 }
+        FILENAME != "/proc/net/packet" && toupper($2) ~ /:0DBD$/ &&
+            $4 == "07" && ($10 in owned) { udp = 1 }
+        END { exit !(packet && udp) }
+    ' /proc/net/packet /proc/net/udp
+}
+
+wapp_ready() {
+    [ "$(pidof wapp 2>/dev/null | wc -w)" -eq 2 ] &&
+        [ -S /tmp/wapp_ctrl ] &&
+        { [ "$need_ft" -eq 0 ] || ft_ready; }
+}
+
+# All callers use this lock, including direct calls from mtwifi and watchdog.
+# Background daemons must not inherit the lock descriptor.
+exec 9>"$LOCK" || exit 1
+flock -x 9 || exit 1
 
 need_2g=0
 need_5g=0
+need_ft=0
 
 for dev in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
     [ "$(uci -q get wireless.$dev.type)" = "mtwifi" ] || continue
+    [ "$(uci -q get wireless.$dev.disabled)" != "1" ] || continue
 
     band="$(dev_band "$dev")"
     [ -n "$band" ] || continue
@@ -84,6 +126,13 @@ for dev in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/
 
     for iface in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
         [ "$(uci -q get wireless.$iface.device)" = "$dev" ] || continue
+
+        [ "$(uci -q get wireless.$iface.disabled)" != "1" ] || continue
+        if [ "$band" != "6g" ] && [ "$(uci -q get wireless.$iface.mode)" = "ap" ] &&
+           [ "$(uci -q get wireless.$iface.ieee80211r)" = "1" ]; then
+            want=1
+            need_ft=1
+        fi
 
         thres="$(uci -q get wireless.$iface.steeringthresold)"
         case "$thres" in
@@ -101,28 +150,32 @@ for dev in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/
     esac
 done
 
-want_state="ra0=${need_2g} rax0=${need_5g}"
-log_i "requirements: $want_state"
+want_state="ra0=${need_2g} rax0=${need_5g} ft=${need_ft}"
 
 if [ "$need_2g" = "0" ] && [ "$need_5g" = "0" ]; then
-    log_i "no radio needs wapp, make sure it is stopped"
-    rm -f "$STATE_FILE"
-    killall bs20 2>/dev/null
-    killall wapp 2>/dev/null
+    if [ -f "$STATE_FILE" ] || pidof wapp bs20 >/dev/null 2>&1; then
+        log_i "no radio needs wapp, stopping wapp and bs20"
+        rm -f "$STATE_FILE"
+        killall bs20 wapp 2>/dev/null
+    fi
     exit 0
 fi
 
-# pidof alone is not enough: wapp forks twice and can lose one instance while
-# still passing the check, after which every wappctrl call fails with rc=255.
-# Require the expected process count plus a responsive control socket.
-want_wapp=2
-have_wapp=$(pidof wapp 2>/dev/null | wc -w)
-if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "$want_state" ] \
-   && [ "$have_wapp" -ge "$want_wapp" ] && [ -S /tmp/wapp_ctrl ]; then
-    log_i "wapp already running with $want_state ($have_wapp procs), nothing to do"
+if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "$want_state" ] &&
+   wapp_ready && pidof bs20 >/dev/null 2>&1; then
     exit 0
 fi
 
+# Hotplug may run before the LAN bridge or AP interfaces are ready.
+# The watchdog retries after the devices appear.
+if [ "$need_ft" -eq 1 ]; then
+    [ -r /sys/class/net/br-lan/ifindex ] || exit 0
+    [ "$need_2g" -eq 0 ] || [ -d /sys/class/net/ra0 ] || exit 0
+    [ "$need_5g" -eq 0 ] || [ -d /sys/class/net/rax0 ] || exit 0
+fi
+
+log_i "starting wapp with $want_state"
+rm -f "$STATE_FILE"
 run_cmd sh -c "killall bs20 2>/dev/null || true"
 run_cmd sh -c "killall wapp 2>/dev/null || true"
 # A killed wapp leaves its unix sockets behind, and a stale /tmp/wapp_ctrl makes
@@ -150,25 +203,15 @@ else
     run_bg wapp -d1 -v2 -crax0
 fi
 
-sleep 1
-
-# Fixed delays are unreliable: 3s was measured to be too short while 10s always
-# worked. Wait for the control socket to actually appear.
 wait_i=0
-while [ "$wait_i" -lt 15 ]; do
-    [ -S /tmp/wapp_ctrl ] && break
+until [ -S /tmp/wapp_ctrl ]; do
+    if [ "$wait_i" -ge 15 ]; then
+        log_e "wapp control socket not ready within 15s ($want_state)"
+        exit 1
+    fi
     sleep 1
     wait_i=$((wait_i + 1))
 done
-if [ "$wait_i" -ge 15 ]; then
-    log_e "wapp control socket did not appear within 15s"
-fi
-
-if ! pidof wapp >/dev/null 2>&1; then
-    log_e "wapp failed to start, is the mtwifi-wapp package selected in the image?"
-    rm -f "$STATE_FILE"
-    exit 1
-fi
 
 for dev in ra0 rax0; do
     [ -d "/sys/class/net/$dev" ] || continue
@@ -198,6 +241,16 @@ for iface in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$
     run_cmd /sbin/setbssid "$target" "$bssid_list"
 done
 
-echo "$want_state" > "$STATE_FILE"
+wait_i=0
+until wapp_ready && pidof bs20 >/dev/null 2>&1; do
+    if [ "$wait_i" -ge 15 ]; then
+        log_e "wapp or bs20 not ready ($want_state)"
+        exit 1
+    fi
+    sleep 1
+    wait_i=$((wait_i + 1))
+done
+
+printf '%s\n' "$want_state" > "$STATE_FILE"
 
 log_i "startwapp.sh done"
