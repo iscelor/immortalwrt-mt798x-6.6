@@ -1,9 +1,10 @@
 #!/bin/sh
 #
 # Push the 802.11v neighbour list down to wapp: the candidate BSSIDs a client
-# may be steered to, plus the operating channel advertised by this interface.
+# may be steered to, plus the optional operating channel of the candidate.
 #
-# usage: setbssid <ifname> <mac>[/<mac>...]
+# usage: setbssid <ifname> <mac>[/<mac>...] [channel|-]
+# Providing a channel snapshot replaces the list. Two arguments keep append mode.
 #
 # `uci get` returns a space separated UCI list while older LuCI builds stored
 # the value slash separated, accept both separators.
@@ -20,23 +21,18 @@ log_e() {
 }
 
 run_cmd() {
-    log_i "exec: $*"
-    "$@"
-    local rc=$?
-    if [ "$rc" -eq 0 ]; then
-        log_i "ok($rc): $*"
-    else
-        log_e "fail($rc): $*"
-    fi
-    return "$rc"
+    "$@" || {
+        log_e "wappctrl failed on $iface ($4)"
+        return 1
+    }
 }
 
 dev_band() {
     local dev="$1" band hw
 
-    band="$(uci -q get wireless.$dev.band)"
+    band="$(uci -q get "wireless.$dev.band")"
     if [ -z "$band" ]; then
-        hw="$(uci -q get wireless.$dev.hwmode)"
+        hw="$(uci -q get "wireless.$dev.hwmode")"
         case "$hw" in
             11a|11ac|11ax) band="5g" ;;
             11g|11b|11bg) band="2g" ;;
@@ -54,7 +50,7 @@ iface="$1"
 bssid="$2"
 
 if [ -z "$iface" ] || [ -z "$bssid" ]; then
-    log_e "invalid args: iface='$iface' bssid='$bssid'"
+    log_e "missing interface or neighbour list"
     exit 1
 fi
 
@@ -75,39 +71,59 @@ esac
 # candidate entirely. The value now comes from the optional `steeringtargetch`
 # option; when it is absent nothing is pushed and the driver resolves the
 # channel from its own scan result.
-channel=""
-for iface_s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
-    [ "$(dev_band "$(uci -q get wireless.$iface_s.device)")" = "$want_band" ] || continue
-    chan="$(uci -q get wireless.$iface_s.steeringtargetch)"
-    case "$chan" in
-        ''|0|auto) continue ;;
-    esac
-    channel="$chan"
-    break
-done
-
-if [ -n "$channel" ]; then
-    run_cmd wappctrl "$iface" mbo nebor_op_ch "$channel"
-else
-    log_i "no steeringtargetch for band $want_band, let the driver resolve it"
+channel="${3:-}"
+if [ "$#" -lt 3 ]; then
+    for iface_s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+        [ "$(dev_band "$(uci -q get "wireless.$iface_s.device")")" = "$want_band" ] || continue
+        chan="$(uci -q get "wireless.$iface_s.steeringtargetch")"
+        case "$chan" in
+            ''|0|auto) continue ;;
+        esac
+        channel="$chan"
+        break
+    done
 fi
+case "$channel" in
+    ''|-) channel="" ;;
+    *[!0-9]*|0*) log_e "invalid candidate channel"; exit 1 ;;
+    *) [ "$channel" -le 233 ] || exit 1 ;;
+esac
 
+# 先校验整个候选列表，错误配置不能清掉原来可用的邻居。
+replace=0
+[ "$#" -lt 3 ] || replace=1
+set -f
 OLD_IFS="$IFS"
 IFS=' /,'
-for var in $bssid; do
+# shellcheck disable=SC2086
+set -- $bssid
+IFS="$OLD_IFS"
+have_neighbor=0
+for var in "$@"; do
     [ -n "$var" ] || continue
     case "$var" in
         [0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f])
-            ;;
+            have_neighbor=1 ;;
         *)
-            log_e "skip invalid neighbour bssid '$var'"
-            continue
+            log_e "invalid neighbour on $iface"
+            exit 1
             ;;
     esac
-    log_i "apply neighbor bssid=$var on iface=$iface"
-    run_cmd wappctrl "$iface" mbo nebor_bssid "$var"
-    run_cmd wappctrl "$iface" mbo add_test_nr "$var"
 done
-IFS="$OLD_IFS"
+[ "$have_neighbor" = 1 ] || exit 1
 
-log_i "setbssid done"
+if [ "$replace" = 1 ]; then
+    run_cmd wappctrl "$iface" mbo reset_default || exit 1
+fi
+if [ -n "$channel" ]; then
+    run_cmd wappctrl "$iface" mbo nebor_op_ch "$channel" || exit 1
+else
+    log_i "no steeringtargetch for band $want_band, let the driver resolve it"
+fi
+for var in "$@"; do
+    [ -n "$var" ] || continue
+    run_cmd wappctrl "$iface" mbo nebor_bssid "$var" || exit 1
+    run_cmd wappctrl "$iface" mbo add_test_nr "$var" || exit 1
+done
+
+log_i "setbssid done on $iface"

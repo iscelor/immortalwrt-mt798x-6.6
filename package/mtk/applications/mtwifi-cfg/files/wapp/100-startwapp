@@ -1,6 +1,9 @@
 #!/bin/sh
-# startwapp.sh serializes hotplug, mtwifi, and watchdog calls.
-[ -x /sbin/startwapp.sh ] || exit 0
-[ -n "${ACTION:-}" ] || exit 0
-
-/sbin/startwapp.sh
+# 无线接口由 netifd 在 setup 收尾通知，这里只补 LAN 就绪和更新事件。
+case "${ACTION:-}:${INTERFACE:-}" in
+	ifup:lan|ifupdate:lan)
+		if [ -x /sbin/startwapp.sh ]; then
+			/sbin/startwapp.sh --event </dev/null >/dev/null 2>&1 || :
+		fi
+		;;
+esac
