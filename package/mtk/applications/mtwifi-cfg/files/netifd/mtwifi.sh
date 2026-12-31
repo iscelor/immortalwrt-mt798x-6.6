@@ -3,6 +3,7 @@
 # Copyright (c) 2023, hanwckf <hanwckf@vip.qq.com>
 #
 
+# shellcheck disable=SC1091
 . /lib/netifd/netifd-wireless.sh
 
 init_wireless_driver "$@"
@@ -72,7 +73,7 @@ mtwifi_vif_sta_config() {
 mtwifi_vif_ap_set_data() {
 	local ifname=""
 
-	if [ ! $AP_IDX -gt $MTWIFI_MAX_AP_IDX ]; then
+	if [ "$AP_IDX" -le "$MTWIFI_MAX_AP_IDX" ]; then
 		ifname="${MTWIFI_AP_IF_PREFIX}${AP_IDX}"
 		AP_IDX=$((AP_IDX+1))
 	fi
@@ -83,7 +84,7 @@ mtwifi_vif_ap_set_data() {
 mtwifi_vif_sta_set_data() {
 	local ifname=""
 
-	if [ ! $APCLI_IDX -gt $MTWIFI_MAX_APCLI_IDX ]; then
+	if [ "$APCLI_IDX" -le "$MTWIFI_MAX_APCLI_IDX" ]; then
 		ifname="${MTWIFI_APCLI_IF_PREFIX}${APCLI_IDX}"
 		APCLI_IDX=$((APCLI_IDX+1))
 	fi
@@ -102,8 +103,8 @@ drv_mtwifi_setup() {
 
 	logger -t "netifd-mtwifi" "up: $dev"
 
-	MTWIFI_AP_IF_PREFIX="$(l1util get $dev ext_ifname)"
-	MTWIFI_APCLI_IF_PREFIX="$(l1util get $dev apcli_ifname)"
+	MTWIFI_AP_IF_PREFIX="$(l1util get "$dev" ext_ifname)"
+	MTWIFI_APCLI_IF_PREFIX="$(l1util get "$dev" apcli_ifname)"
 
 	AP_IDX=0
 	for_each_interface ap mtwifi_vif_ap_set_data
@@ -111,14 +112,25 @@ drv_mtwifi_setup() {
 	APCLI_IDX=0
 	for_each_interface sta mtwifi_vif_sta_set_data
 
-	json_dump | /sbin/mtwifi_cfg setup
+	json_dump | MTWIFI_WAPP_DEFER=1 /sbin/mtwifi_cfg setup || {
+		lock -u "$LOCK_FILE"
+		return 1
+	}
 
 	for_each_interface ap mtwifi_vif_ap_config
 	for_each_interface sta mtwifi_vif_sta_config
 
-	wireless_set_up
+	wireless_set_up || {
+		lock -u "$LOCK_FILE"
+		return 1
+	}
 
 	lock -u $LOCK_FILE
+
+	# 双频接口全部恢复后再请求检查，不在无线锁内等待网桥就绪。
+	if [ -x /sbin/startwapp.sh ]; then
+		/sbin/startwapp.sh --event </dev/null >/dev/null 2>&1 || :
+	fi
 }
 
 drv_mtwifi_teardown() {

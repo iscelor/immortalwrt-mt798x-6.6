@@ -1,256 +1,323 @@
 #!/bin/sh
-#
-# Start wapp/bs20 when at least one radio actually needs them, then push the
-# 802.11v neighbour list down.
-#
-# Requirements are derived from the configuration instead of a single hardcoded
-# UCI section name, so 2.4G-only steering, MT7988 and renamed radios all work:
-#
-#   - wifi-device: wapp=1 or bandsteering=1
-#   - wifi-iface:  steeringthresold < 0
-#
-#   - enabled AP wifi-iface: ieee80211r=1 (wapp carries FT key exchanges)
-#
-# The script is idempotent: a state file records the interfaces wapp was
-# started for, and a repeated hotplug event for an unchanged configuration
-# does not restart the daemon.
-#
+# 只由 procd 事件和看门狗执行检查。直接调用仍支持同步检查一次。
+RUNDIR=/var/run
+STATE_FILE="$RUNDIR/wapp.state"
+STARTING="$RUNDIR/wapp.starting"
+HEALTH="$RUNDIR/wapp.health"
+NEIGHBORS="$RUNDIR/wapp.neighbors"
 
-LOG_TAG="wapp"
-STATE_FILE="/var/run/wapp.state"
-LOCK="/var/run/startwapp.flock"
+save() (
+    umask 077
+    printf '%s\n' "$2" > "$1.$$" && mv -f "$1.$$" "$1"
+)
 
-log_i() {
-    logger -t "$LOG_TAG" "INFO: $*"
+report() {
+    local last=
+    [ ! -f "$HEALTH" ] || read -r last < "$HEALTH"
+    [ "$last" != "$1" ] || return 0
+    logger -t wapp "$1"
+    save "$HEALTH" "$1"
 }
 
-log_e() {
-    logger -t "$LOG_TAG" "ERROR: $*"
-}
-
-run_cmd() {
-    log_i "exec: $*"
-    "$@"
-    local rc=$?
-    if [ "$rc" -eq 0 ]; then
-        log_i "ok($rc): $*"
-    else
-        log_e "fail($rc): $*"
+# 使用开机秒数，避免联网校时提前解除冷却。整组和 bs20 单独恢复各自限速。
+allow_attempt() {
+    local file="$RUNDIR/wapp.$1.attempts" now first=-600 last=-600 rest
+    read -r now rest < /proc/uptime || return 1
+    now=${now%%.*}
+    if [ -f "$file" ]; then
+        read -r first last < "$file" || return 1
     fi
-    return "$rc"
+    [ "$((now - first))" -ge 600 ] && [ "$((now - last))" -ge 15 ] || return 1
+    save "$file" "$last $now"
 }
 
-run_bg() {
-    log_i "exec(bg): $*"
-    "$@" 9>&- >/dev/null 2>&1 &
-    log_i "started pid=$!: $*"
+ctrl_socket_exists() {
+    [ -S /tmp/wapp_ctrl ]
 }
 
-# Band of a wifi-device, normalised to 2g/5g/6g.
-dev_band() {
-    local dev="$1" band hw
-
-    band="$(uci -q get wireless.$dev.band)"
-    if [ -z "$band" ]; then
-        hw="$(uci -q get wireless.$dev.hwmode)"
-        case "$hw" in
-            11a|11ac|11ax) band="5g" ;;
-            11g|11b|11bg) band="2g" ;;
-        esac
-    fi
-
-    case "$band" in
-        2g|2.4g) echo "2g" ;;
-        5g) echo "5g" ;;
-        6g) echo "6g" ;;
-    esac
-}
-
-# Match socket inodes to wapp so unrelated listeners cannot satisfy the check.
-ft_ready() {
-    local bridge_index pid fd socket inodes=""
-    bridge_index="$(cat /sys/class/net/br-lan/ifindex 2>/dev/null)" || return 1
-    [ -n "$bridge_index" ] || return 1
-
-    for pid in $(pidof wapp); do
+# 对照本进程持有的套接字，不能用同端口的其他服务或残留文件充当就绪证据。
+socket_ready() {
+    local pid fd socket owners=""
+    ctrl_socket_exists || return 1
+    for pid in "$@"; do
         for fd in /proc/"$pid"/fd/*; do
             socket="$(readlink "$fd" 2>/dev/null)" || continue
             case "$socket" in
                 socket:\[*\])
                     socket=${socket#socket:\[}
-                    inodes="$inodes ${socket%\]}"
+                    owners="$owners $pid:${socket%\]}"
                     ;;
             esac
         done
     done
-    [ -n "$inodes" ] || return 1
 
-    awk -v bridge="$bridge_index" -v inodes="$inodes" '
-        BEGIN {
-            count = split(inodes, list, " ")
-            for (i = 1; i <= count; i++) owned[list[i]] = 1
-        }
+    set -- /proc/net/unix
+    if [ "$need_ft" = 1 ]; then
+        set -- "$@" /proc/net/packet /proc/net/udp /proc/net/tcp
+    fi
+    awk -v bridge="$bridge_index" -v ft="$need_ft" -v owners="$owners" '
+        FILENAME == "/proc/net/unix" && $8 == "/tmp/wapp_ctrl" { control[$7] = 1 }
         FILENAME == "/proc/net/packet" && tolower($4) == "eeee" &&
-            $5 == bridge && $6 == 1 && ($9 in owned) { packet = 1 }
-        FILENAME != "/proc/net/packet" && toupper($2) ~ /:0DBD$/ &&
-            $4 == "07" && ($10 in owned) { udp = 1 }
-        END { exit !(packet && udp) }
-    ' /proc/net/packet /proc/net/udp
+            $5 == bridge && $6 == 1 { ether[$9] = 1 }
+        toupper($2) ~ /:0DBD$/ {
+            if (FILENAME == "/proc/net/udp" && $4 == "07") datagram[$10] = 1
+            if (FILENAME == "/proc/net/tcp" && $4 == "0A") listener[$10] = 1
+        }
+        END {
+            # fork 后一个 inode 可能有多个持有者，逐个按 PID 归并。
+            n = split(owners, list, " ")
+            for (i = 1; i <= n; i++) {
+                split(list[i], pair, ":")
+                p = pair[1]; inode = pair[2]
+                if (inode in control) ctrl = 1
+                if (inode in ether) packet[p] = 1
+                if (inode in datagram) udp[p] = 1
+                if (inode in listener) tcp[p] = 1
+            }
+            for (p in packet) if (udp[p] && tcp[p]) ready = 1
+            exit !(ctrl && (!ft || ready))
+        }
+    ' "$@"
+}
+
+owns_pid() {
+    case "$2" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "$(readlink "/proc/$2/exe" 2>/dev/null)" = "/sbin/$1" ]
 }
 
 wapp_ready() {
-    [ "$(pidof wapp 2>/dev/null | wc -w)" -eq 2 ] &&
-        [ -S /tmp/wapp_ctrl ] &&
-        { [ "$need_ft" -eq 0 ] || ft_ready; }
+    # shellcheck disable=SC2046
+    set -- $(pidof wapp 2>/dev/null)
+    [ "$#" = 2 ] && owns_pid wapp "$1" && owns_pid wapp "$2" && socket_ready "$@"
 }
 
-# All callers use this lock, including direct calls from mtwifi and watchdog.
-# Background daemons must not inherit the lock descriptor.
-exec 9>"$LOCK" || exit 1
-flock -x 9 || exit 1
+bs_ready() {
+    # shellcheck disable=SC2046
+    set -- $(pidof bs20 2>/dev/null)
+    [ "$#" = 1 ] && owns_pid bs20 "$1"
+}
 
-need_2g=0
-need_5g=0
-need_ft=0
-
-for dev in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
-    [ "$(uci -q get wireless.$dev.type)" = "mtwifi" ] || continue
-    [ "$(uci -q get wireless.$dev.disabled)" != "1" ] || continue
-
-    band="$(dev_band "$dev")"
-    [ -n "$band" ] || continue
-
-    want=0
-    [ "$(uci -q get wireless.$dev.wapp)" = "1" ] && want=1
-    [ "$(uci -q get wireless.$dev.bandsteering)" = "1" ] && want=1
-
-    for iface in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
-        [ "$(uci -q get wireless.$iface.device)" = "$dev" ] || continue
-
-        [ "$(uci -q get wireless.$iface.disabled)" != "1" ] || continue
-        if [ "$band" != "6g" ] && [ "$(uci -q get wireless.$iface.mode)" = "ap" ] &&
-           [ "$(uci -q get wireless.$iface.ieee80211r)" = "1" ]; then
-            want=1
-            need_ft=1
-        fi
-
-        thres="$(uci -q get wireless.$iface.steeringthresold)"
-        case "$thres" in
-            ''|0) ;;
-            -*) want=1 ;;
-        esac
+wait_ready() {
+    local left=15
+    until "$1"; do
+        [ "$left" -gt 0 ] || return 1
+        sleep 1
+        left=$((left - 1))
     done
+}
 
-    [ "$want" = "1" ] || continue
+stop_component() {
+    local name="$1" pids pid left=5
+    pids="$(pidof "$name" 2>/dev/null)" || return 0
+    for pid in $pids; do
+        owns_pid "$name" "$pid" || return 1
+    done
+    for pid in $pids; do
+        # 父进程退出时可能已经带走子进程，发信号前再次确认路径和 PID。
+        if owns_pid "$name" "$pid"; then kill -TERM "$pid" 2>/dev/null || :; fi
+    done
+    while pidof "$name" >/dev/null 2>&1; do
+        [ "$left" -gt 0 ] || return 1
+        sleep 1
+        left=$((left - 1))
+    done
+}
 
-    case "$band" in
-        2g) need_2g=1 ;;
-        5g) need_5g=1 ;;
-        6g) log_i "radio $dev is 6GHz, wapp has no 6GHz control interface, ignored" ;;
+clear_stale_sockets() {
+    local path
+    for path in /tmp/wapp_ctrl /tmp/wapp_server; do
+        [ ! -L "$path" ] || return 1
+        [ -e "$path" ] || continue
+        [ -S "$path" ] || return 1
+        awk -v path="$path" '$8 == path { found=1 } END { exit found }' /proc/net/unix || return 1
+        rm -f "$path" || return 1
+    done
+}
+
+update_map() {
+    local file=/etc/map/1905d.cfg
+    [ -f "$file" ] || return 0
+    if grep -Fxq "map_controller_alid=$bridge_mac" "$file" &&
+       grep -Fxq "map_agent_alid=$bridge_mac" "$file"; then
+        return 0
+    fi
+    sed -i -e "s/^map_controller_alid=.*/map_controller_alid=$bridge_mac/" \
+           -e "s/^map_agent_alid=.*/map_agent_alid=$bridge_mac/" "$file"
+}
+
+launch() {
+    # 常驻进程不能继承检查锁或触发脚本的标准输入。
+    "$@" 9>&- </dev/null >/dev/null 2>&1 &
+}
+
+start_wapp() {
+    local dev option
+    reason=stop-timeout
+    stop_component bs20 && stop_component wapp || return 1
+    reason=control-path-busy
+    clear_stale_sockets || return 1
+    reason=map-config
+    update_map || return 1
+
+    set -- /sbin/wapp -d1 -v2
+    if [ "$need_2g" = 1 ]; then set -- "$@" -cra0; fi
+    if [ "$need_5g" = 1 ]; then set -- "$@" -crax0; fi
+    launch "$@"
+    reason=control-timeout
+    wait_ready ctrl_socket_exists || return 1
+
+    for dev in ra0 rax0; do
+        case "$dev:$need_2g:$need_5g" in ra0:1:*|rax0:*:1) ;; *) continue ;; esac
+        for option in mapR2Enable=0 mapTSEnable=0 mapR3Enable=0 DppEnable=0 mapEnable=2; do
+            # 部分驱动未编译可选功能。记录失败，避免可选开关触发反复拉起。
+            /usr/bin/timeout -k 1 3 iwpriv "$dev" set "$option" >/dev/null 2>&1 ||
+                logger -t wapp "driver warning $dev $option"
+        done
+    done
+    reason=wapp-sockets
+    wait_ready wapp_ready
+}
+
+start_bs() {
+    reason=bs20-stop
+    stop_component bs20 || return 1
+    launch /sbin/bs20
+    reason=bs20-start
+    wait_ready bs_ready
+}
+
+push_neighbors() {
+    local channel list
+    channel=${2%% *}
+    list=${2#* }
+    if [ "$2" = - ]; then
+        /usr/bin/timeout -k 1 3 /sbin/wappctrl "$1" mbo reset_default >/dev/null 2>&1
+    else
+        /usr/bin/timeout -k 1 10 /sbin/setbssid "$1" "$list" "$channel" >/dev/null 2>&1
+    fi
+}
+
+refresh_neighbors() {
+    local wanted="$peers2|$peers5"
+    [ ! -f "$NEIGHBORS" ] || [ "$(cat "$NEIGHBORS")" != "$wanted" ] || return 0
+    reason=neighbor-cooldown
+    allow_attempt neighbors || return 1
+    reason=neighbor-update
+    if [ "$need_2g" = 1 ]; then push_neighbors ra0 "$peers2" || return 1; fi
+    if [ "$need_5g" = 1 ]; then push_neighbors rax0 "$peers5" || return 1; fi
+    save "$NEIGHBORS" "$wanted" && rm -f "$RUNDIR/wapp.neighbors.attempts"
+}
+
+same_binding() {
+    local expected="$binding"
+    snapshot || return 1
+    reason=interfaces-changing
+    [ "$binding" = "$expected" ]
+}
+
+# 只在状态发生变化或检测到故障时复采。单次采样失败不动已有进程。
+action_needed() {
+    action=none
+    if [ "$binding" = off ]; then
+        if [ -f "$STATE_FILE" ] || [ -f "$STARTING" ] || pidof wapp bs20 >/dev/null 2>&1; then action=stop; fi
+    elif [ -f "$STARTING" ] && [ "$(cat "$STARTING")" = "$binding" ] && wapp_ready; then
+        action=confirm
+    elif [ ! -f "$STATE_FILE" ] || [ "$(cat "$STATE_FILE")" != "$binding" ]; then
+        action=rebind
+    elif ! wapp_ready; then
+        action=wapp
+    elif ! bs_ready; then
+        action=bs20
+    fi
+}
+
+reconcile() {
+    local action old_action
+    snapshot || return 1
+    # 缺少检查手段不能判定服务损坏，更不能先停掉已有进程。
+    if [ "$binding" != off ]; then
+        reason=missing-runtime
+        [ -x /sbin/wapp ] && [ -x /sbin/bs20 ] && [ -x /usr/bin/timeout ] || return 1
+        reason="socket-tables"
+        [ -r /proc/net/unix ] || return 1
+        if [ "$need_ft" = 1 ]; then
+            [ -r /proc/net/packet ] && [ -r /proc/net/udp ] && [ -r /proc/net/tcp ] || return 1
+        fi
+    fi
+    action_needed
+    if [ "$action" != none ]; then
+        old_action=$action
+        sleep 1
+        same_binding || return 1
+        action_needed
+        if [ "$action" != "$old_action" ]; then reason=service-changing; return 1; fi
+    fi
+
+    case "$action" in
+        stop)
+            reason=stop-timeout
+            stop_component bs20 && stop_component wapp || return 1
+            rm -f "$STATE_FILE" "$STARTING" "$NEIGHBORS" || return 1
+            ;;
+        rebind|wapp)
+            reason=wapp-cooldown
+            allow_attempt wapp || return 1
+            logger -t wapp "starting wapp ($action), existing FT clients unverified"
+            rm -f "$STATE_FILE" "$STARTING" "$NEIGHBORS" || return 1
+            start_wapp || return 1
+            # 启动后的链路采样可能暂时失败，保留待核对的绑定，避免下轮重复重启。
+            reason="state-write"
+            save "$STARTING" "$binding" && same_binding || return 1
+            ;;
     esac
-done
 
-want_state="ra0=${need_2g} rax0=${need_5g} ft=${need_ft}"
-
-if [ "$need_2g" = "0" ] && [ "$need_5g" = "0" ]; then
-    if [ -f "$STATE_FILE" ] || pidof wapp bs20 >/dev/null 2>&1; then
-        log_i "no radio needs wapp, stopping wapp and bs20"
-        rm -f "$STATE_FILE"
-        killall bs20 wapp 2>/dev/null
+    if [ "$binding" = off ]; then report disabled; return; fi
+    if [ "$action" != none ]; then
+        if [ "$action" = bs20 ]; then
+            reason=bs20-cooldown
+            allow_attempt bs20 || return 1
+        else
+            # 整组恢复已经扣过 wapp 的预算，不能停完 bs20 再被独立冷却拦下。
+            reason="state-write"
+            wapp_ready && mv -f "$STARTING" "$STATE_FILE" || return 1
+        fi
+        logger -t wapp "starting bs20 ($action)"
+        rm -f "$NEIGHBORS" || return 1
+        start_bs && same_binding || return 1
+        reason=service-postcheck
+        wapp_ready && bs_ready || return 1
     fi
-    exit 0
-fi
+    refresh_neighbors || return 1
+    report ready
+}
 
-if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "$want_state" ] &&
-   wapp_ready && pidof bs20 >/dev/null 2>&1; then
-    exit 0
-fi
-
-# Hotplug may run before the LAN bridge or AP interfaces are ready.
-# The watchdog retries after the devices appear.
-if [ "$need_ft" -eq 1 ]; then
-    [ -r /sys/class/net/br-lan/ifindex ] || exit 0
-    [ "$need_2g" -eq 0 ] || [ -d /sys/class/net/ra0 ] || exit 0
-    [ "$need_5g" -eq 0 ] || [ -d /sys/class/net/rax0 ] || exit 0
-fi
-
-log_i "starting wapp with $want_state"
-rm -f "$STATE_FILE"
-run_cmd sh -c "killall bs20 2>/dev/null || true"
-run_cmd sh -c "killall wapp 2>/dev/null || true"
-# A killed wapp leaves its unix sockets behind, and a stale /tmp/wapp_ctrl makes
-# every later wappctrl fail with "Connect to server address fail".
-rm -f /tmp/wapp_ctrl /tmp/wapp_server
-
-br0_mac="$(cat /sys/class/net/br-lan/address 2>/dev/null)"
-ctrlr_al_mac="$br0_mac"
-agent_al_mac="$br0_mac"
-
-log_i "bridge mac: ${br0_mac:-<none>}"
-
-if [ -n "$br0_mac" ] && [ -f /etc/map/1905d.cfg ]; then
-    run_cmd sed -i "s/map_controller_alid=.*/map_controller_alid=${ctrlr_al_mac}/g" /etc/map/1905d.cfg
-    run_cmd sed -i "s/map_agent_alid=.*/map_agent_alid=${agent_al_mac}/g" /etc/map/1905d.cfg
-fi
-
-sleep 2
-
-if [ "$need_2g" = "1" ] && [ "$need_5g" = "1" ]; then
-    run_bg wapp -d1 -v2 -cra0 -crax0
-elif [ "$need_2g" = "1" ]; then
-    run_bg wapp -d1 -v2 -cra0
-else
-    run_bg wapp -d1 -v2 -crax0
-fi
-
-wait_i=0
-until [ -S /tmp/wapp_ctrl ]; do
-    if [ "$wait_i" -ge 15 ]; then
-        log_e "wapp control socket not ready within 15s ($want_state)"
-        exit 1
-    fi
-    sleep 1
-    wait_i=$((wait_i + 1))
-done
-
-for dev in ra0 rax0; do
-    [ -d "/sys/class/net/$dev" ] || continue
-    run_cmd iwpriv "$dev" set mapR2Enable=0
-    run_cmd iwpriv "$dev" set mapTSEnable=0
-    run_cmd iwpriv "$dev" set mapR3Enable=0
-    run_cmd iwpriv "$dev" set DppEnable=0
-    run_cmd iwpriv "$dev" set mapEnable=2
-done
-
-run_bg bs20
-
-[ -d /sys/class/net/rax0 ] && run_cmd wappctrl rax0 mbo reset_default
-[ -d /sys/class/net/ra0 ] && run_cmd wappctrl ra0 mbo reset_default
-
-for iface in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
-    bssid_list="$(uci -q get wireless.$iface.steeringbssid)"
-    [ -n "$bssid_list" ] || continue
-
-    case "$(dev_band "$(uci -q get wireless.$iface.device)")" in
-        2g) target=ra0 ;;
-        5g) target=rax0 ;;
-        *) continue ;;
+main() {
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    case "${1:-}" in
+        --event)
+            # netifd 只通知 procd，后台进程不会继承无线配置的管道和锁。
+            ubus -t 2 call service event '{"type":"mtwifi.wapp","data":{}}'
+            return
+            ;;
+        --dispatch)
+            # procd 的脚本队列由全系统共用，等待链路及套接字放到队列外。
+            /sbin/startwapp.sh </dev/null >/dev/null 2>&1 &
+            return 0
+            ;;
+        '') ;;
+        *) return 2 ;;
     esac
 
-    [ -d "/sys/class/net/$target" ] || continue
-    run_cmd /sbin/setbssid "$target" "$bssid_list"
-done
-
-wait_i=0
-until wapp_ready && pidof bs20 >/dev/null 2>&1; do
-    if [ "$wait_i" -ge 15 ]; then
-        log_e "wapp or bs20 not ready ($want_state)"
-        exit 1
+    exec 9>"$RUNDIR/startwapp.flock" || return 1
+    flock -n 9 || return 0
+    # shellcheck disable=SC1091
+    . /lib/functions.sh
+    # shellcheck source=wapp-interfaces.sh
+    . /lib/mtwifi/wapp-interfaces.sh
+    if ! reconcile; then
+        report "pending $reason"
+        return 1
     fi
-    sleep 1
-    wait_i=$((wait_i + 1))
-done
+}
 
-printf '%s\n' "$want_state" > "$STATE_FILE"
-
-log_i "startwapp.sh done"
+main "$@"

@@ -69,10 +69,25 @@ call_usermodehelper(path, argv, envp, UMH_NO_WAIT);
 
 | 文件 | 改动 |
 |---|---|
-| `startwapp.sh` | 按配置**推导**是否需要 wapp（device 的 `wapp`/`bandsteering`，iface 的 `steeringthresold<0`；11r 走驱动侧 `FtSupport`，不触发 wapp），不再依赖固定段名；按 `band` 决定 `-cra0`/`-crax0`；状态文件做幂等，配置没变就不重启 daemon；wapp 起不来时明确报错 |
-| `100-startwapp` | 加锁目录串行化 hotplug 事件，重叠事件直接丢弃；清理陈旧锁 |
-| `steeringsta` | 校验接口名/MAC 格式；`pidof wapp` 预检；`timeout 3` 包裹 `wappctrl`，避免 daemon 卡死拖住内核 worker |
-| `setbssid` | 同时接受空格与 `/` 分隔；逐个校验 MAC；按接口所在频段选择要通告的信道，不再固定读 `MT7981_1_1`/`MT7986_1_1` |
+| `wapp-interfaces.sh` | 按启用的 AP 及其频段选择 `ra0` 或 `rax0`。设备启用 `wapp`、`bandsteering`，或 AP 启用 `ieee80211r`、配置负的 `steeringthresold` 都会请求服务 |
+| `100-startwapp`、`mtwifi.sh` | LAN 上线或更新、无线配置结束并释放锁后通知 procd（系统服务管理器） |
+| `startwapp.sh` | 检查接口和进程实际持有的通信套接字。整组恢复和单独恢复 bs20 分开限速 |
+| `steeringsta` | 校验接口名和终端地址，通过驱动的 `BtmSteer` 请求引导，失败后重试一次 |
+| `setbssid` | 接受空格、逗号和斜杠分隔的候选列表。自动更新时先校验，再按候选 AP 的信道下发 |
+
+### wapp 的启动与恢复（第一阶段）
+
+看门狗在网络服务前注册，收到通知后由 procd 在 500 毫秒内合并重复请求。后台检查使用非阻塞锁，避免拖住网络配置。启动时立即检查一次，此后默认每 20 秒巡检，补上错过的事件。无线正在重配时跳过本轮。
+
+启动或恢复前，隔 1 秒检查两次。两次接口信息和需要采取的动作须一致。检查网桥及所需无线接口的编号、地址、链路和主 AP 指定的固定地址。驱动报告 `unknown` 时仍要求链路有效。启用 802.11r 快速漫游（FT）还要求相应接口加入 `br-lan` 且网桥有可用的 IPv4 地址。使用其他网桥或纯 IPv6 的 FT 网络不在当前支持范围内。
+
+检查当前随包版本的两个 wapp 进程、控制套接字的归属及 bs20。FT 模式还检查同一个 wapp 进程是否持有网桥上的 `0xEEEE` 套接字、UDP 3517 和 TCP 3517 监听套接字。升级闭源二进制后要重新验证这些条件。
+
+- 地址、接口编号、网桥网段或 FT 需求改变，或确认 wapp 进程、通信套接字缺失时，才重新绑定。仅 bs20 异常时单独恢复它。候选列表和信道单独刷新，失败不重启 wapp。
+- 整组启动和单独恢复 bs20 各自每 600 秒最多尝试两次，同类尝试至少间隔 15 秒。失败的邻居刷新也限速，成功即清除该项计数。进程退出超时、通信路径仍被占用时停止本次操作。
+- 不根据一次漫游拒绝、暂时无流量或终端未登记重启服务。服务正常时仍可能遗漏早已入网的终端，见[第二阶段验证方案](wapp-ft-validation.md)。
+
+在源码根目录分别运行 `sh tests/wapp-interfaces.sh`、`sh tests/wapp-sockets.sh` 和 `sh tests/wapp-lifecycle.sh`。测试使用模拟的接口、进程和时间，不接触实际无线设备。合入前仍需编译目标固件，并在隔离设备上验证冷启动、无线重载、单项故障及双向漫游。
 
 ### 打包（Ruijie 式重构）
 
@@ -83,8 +98,7 @@ call_usermodehelper(path, argv, envp, UMH_NO_WAIT);
 
 ## 三、前置条件
 
-无。选了 `mtwifi-cfg` 即全部就绪。固件体积较原先增大约 2 MB
-（wapp 约 1.0 MB + bs20 约 0.9 MB + wappctrl 0.24 MB + 压缩后的 openssl 1.1）。
+使用默认软件源并安装 packages feed。`mtwifi-cfg` 还依赖 `flock` 和 `coreutils-timeout`，用于串行检查和限制外部命令等待时间。升级时需要一并安装依赖、服务脚本和接口检查脚本。
 
 `wapp` / `bs20` / `wappctrl` 是联发科闭源二进制，无法重编；OpenSSL 1.1 为源码编译。
 
@@ -102,14 +116,17 @@ uci commit wireless
 wifi reload
 ```
 
-`startwapp.sh` 会由 hotplug 自动拉起 wapp，不需要再额外勾 `WAPP` 开关
-（勾了也只是强制启动，不改变行为）。
+启用上述引导阈值或 FT 后，由 `wapp-watchdog` 处理启动，无须额外勾选 `WAPP`。
 
 ## 五、验证
 
 ```bash
 # wapp 是否在跑、起了哪些接口
 ps w | grep -E "wapp|bs20"
+
+# ready 表示最近一次服务检查通过，pending 后面给出等待原因，disabled 表示无需服务
+cat /var/run/wapp.health
+logread | grep 'wapp:'
 
 # 阈值有没有写进 dat
 grep -i steering /etc/wireless/*/*.dat
@@ -128,8 +145,9 @@ logread | grep wapp-setbssid
 
 - 有 `802.11v steer` 但没有 `wapp-steering` → `steeringsta` 执行失败，查内核日志里的
   `steeringsta: cannot execute helper (...)`。
-- 有 `wapp-steering` 但 `steer request failed` → wapp 没跑或 `wappctrl` 报错。
-- 都成功但客户端不动 → 客户端不支持 BTM，或 `steeringbssid` 没填全。
+- 有 `wapp-steering` 但 `steer request failed` 时，先检查驱动的 `BtmSteer` 返回值。
+- 引导发出后，终端仍可自行决定是否切换。需结合目标端关联结果及业务恢复情况判断。
+- `wapp.state` 只记录已核实的绑定，`wapp.starting` 表示启动后尚待复查。两者都不能证明某台终端已完成 FT 登记。
 
 ## 六、回滚
 
