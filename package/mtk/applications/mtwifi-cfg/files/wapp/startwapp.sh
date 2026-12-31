@@ -5,6 +5,7 @@ STATE_FILE="$RUNDIR/wapp.state"
 STARTING="$RUNDIR/wapp.starting"
 HEALTH="$RUNDIR/wapp.health"
 NEIGHBORS="$RUNDIR/wapp.neighbors"
+FT_START="$RUNDIR/wapp.ft-start"
 
 save() (
     umask 077
@@ -38,6 +39,7 @@ ctrl_socket_exists() {
 # 对照本进程持有的套接字，不能用同端口的其他服务或残留文件充当就绪证据。
 socket_ready() {
     local pid fd socket owners=""
+    iapp_pid=
     ctrl_socket_exists || return 1
     for pid in "$@"; do
         for fd in /proc/"$pid"/fd/*; do
@@ -55,7 +57,7 @@ socket_ready() {
     if [ "$need_ft" = 1 ]; then
         set -- "$@" /proc/net/packet /proc/net/udp /proc/net/tcp
     fi
-    awk -v bridge="$bridge_index" -v ft="$need_ft" -v owners="$owners" '
+    iapp_pid="$(awk -v bridge="$bridge_index" -v ft="$need_ft" -v owners="$owners" '
         FILENAME == "/proc/net/unix" && $8 == "/tmp/wapp_ctrl" { control[$7] = 1 }
         FILENAME == "/proc/net/packet" && tolower($4) == "eeee" &&
             $5 == bridge && $6 == 1 { ether[$9] = 1 }
@@ -74,10 +76,84 @@ socket_ready() {
                 if (inode in datagram) udp[p] = 1
                 if (inode in listener) tcp[p] = 1
             }
-            for (p in packet) if (udp[p] && tcp[p]) ready = 1
+            for (p in packet) if (udp[p] && tcp[p]) { ready++; owner = p }
+            # 归属不唯一时跳过盘点，不能因此重启健康进程。
+            if (ft && ready == 1) print owner
             exit !(ctrl && (!ft || ready))
         }
-    ' "$@"
+    ' "$@")"
+}
+
+ft_instance() {
+    local start part
+    [ -n "$iapp_pid" ] || return 1
+    # 去掉进程名（可能含空格和括号），原第 22 字段是进程启动时刻。
+    start="$(awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$iapp_pid/stat")" || return 1
+    case "$start" in ''|*[!0-9]*) return 1 ;; esac
+    set --
+    for part in $binding; do
+        case "$part" in ra0=*,ft1|rax0=*,ft1) set -- "$@" "${part%%,*}" ;; esac
+    done
+    [ "$#" -gt 0 ] || return 1
+    printf 'iapp_pid=%s start_ticks=%s bridge_index=%s %s\n' "$iapp_pid" "$start" "$bridge_index" "$*"
+}
+
+read_ft_counts() {
+    local reply
+    reply="$(/usr/bin/timeout -k 1 2 iwpriv "$1" rx ft_diag 2>/dev/null)" || return 1
+    # iwpriv 会加接口前缀。只接收完整的 v1 计数，不保存错误回显或未知字段。
+    printf '%s\n' "$reply" | awk -v dev="$1" '
+        BEGIN {
+            fields = "online authorized ft ft_psk ft_reassoc ft_prior ft_unknown cache_live cache_due drv_epoch drv_assoc drv_reassoc"
+            fields = fields " drv_expired drv_req drv_no_sta drv_no_cache drv_no_initial drv_lookup_ok drv_query drv_reply"
+            n = split(fields, names, " ")
+        }
+        NR == 1 && (!NF || (NF == 2 && $1 == dev && $2 == "rx:")) { next }
+        {
+            if (row || NF != n+2 || $1 != "ft_diag" || $2 != "v=1") { bad=1; exit }
+            row = "ft_diag v=1"
+            for (i=1; i<=n; i++) {
+                if (split($(i+2), kv, "=") != 2 || kv[1] != names[i] ||
+                    kv[2] !~ /^[0-9]+$/ || length(kv[2]) > 10 || kv[2]+0 > 4294967295) { bad=1; exit }
+                row = row " " names[i] "=" kv[2]
+            }
+        }
+        END { if (bad || !row) exit 1; print row }
+    '
+}
+
+observe_ft_start() {
+    local instance previous="" part dev reply result now rest
+    if [ "$binding" = off ] || [ "$need_ft" = 0 ]; then
+        [ ! -f "$FT_START" ] || rm -f "$FT_START"
+        return 0
+    fi
+    instance="$(ft_instance)" || instance=unknown
+    [ ! -f "$FT_START" ] || read -r previous < "$FT_START"
+    [ "$instance" != "$previous" ] || return 0
+    # 先占位再释放服务锁，失败保持未知，同一实例不在每次巡检时反复查询。
+    save "$FT_START" "$instance
+status=unknown" || return 1
+    [ "$instance" != unknown ] || return 0
+    exec 9>&-
+    sleep 1
+    same_binding && wapp_ready && [ "$(ft_instance)" = "$instance" ] || return 1
+    read -r now rest < /proc/uptime || return 1
+    result="$instance
+uptime_s=${now%%.*}"
+    for part in $instance; do
+        case "$part" in ra0=*|rax0=*) dev=${part%%=*} ;; *) continue ;; esac
+        reply="$(read_ft_counts "$dev")" || reply=unknown
+        result="$result
+$dev $reply"
+    done
+    # 盘点期间可能发生接口重配、外部进程替换或服务退出，旧结果不能覆盖新实例。
+    same_binding && wapp_ready && [ "$(ft_instance)" = "$instance" ] || return 1
+    (
+        exec 9>"$RUNDIR/startwapp.flock"
+        flock -n 9 && read -r previous < "$FT_START" && [ "$previous" = "$instance" ] &&
+            save "$FT_START" "$result"
+    )
 }
 
 owns_pid() {
@@ -257,12 +333,14 @@ reconcile() {
         stop)
             reason=stop-timeout
             stop_component bs20 && stop_component wapp || return 1
+            rm -f "$FT_START" || :
             rm -f "$STATE_FILE" "$STARTING" "$NEIGHBORS" || return 1
             ;;
         rebind|wapp)
             reason=wapp-cooldown
             allow_attempt wapp || return 1
             logger -t wapp "starting wapp ($action), existing FT clients unverified"
+            rm -f "$FT_START" || :
             rm -f "$STATE_FILE" "$STARTING" "$NEIGHBORS" || return 1
             start_wapp || return 1
             # 启动后的链路采样可能暂时失败，保留待核对的绑定，避免下轮重复重启。
@@ -318,6 +396,7 @@ main() {
         report "pending $reason"
         return 1
     fi
+    observe_ft_start 2>/dev/null || :
 }
 
 main "$@"

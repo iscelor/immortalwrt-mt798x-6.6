@@ -39,6 +39,7 @@ check() {
 }
 
 check 1 yes separate_ctrl_owner
+[ "$iapp_pid" = 202 ]
 ctrl=2004 check 1 yes same_ctrl_owner
 ctrl=9999 check 1 no unrelated_ctrl
 path=./tmp/wapp_other check 1 no wrong_ctrl_path
@@ -54,11 +55,18 @@ udp_state=01 check 1 no wrong_udp_state
 tcp_port=0DBE check 1 no wrong_tcp_port
 tcp_state=01 check 1 no wrong_tcp_state
 packet=9999 udp=9999 tcp=9999 check 0 yes non_ft_ctrl_only
+[ -z "$iapp_pid" ]
 ctrl=9999 check 0 no non_ft_unrelated_ctrl
 # 101 同时持有三项，后遍历的 202 只共享 packet，不能覆盖 101 的归属。
 cp proc/202/fd/1 proc/101/fd/5
 printf 'socket:[1003]\n' > proc/101/fd/6
 udp=1002 tcp=1003 check 1 yes shared_packet_owner
+[ "$iapp_pid" = 101 ]
+# 两个进程都持有完整套接字时，不猜测由谁负责 FT。
+cp proc/202/fd/2 proc/101/fd/7
+cp proc/202/fd/3 proc/101/fd/8
+check 1 yes ambiguous_owner
+[ -z "$iapp_pid" ]
 rm ./tmp/wapp_ctrl
 check 1 no ft_missing_ctrl
 check 0 no non_ft_missing_ctrl

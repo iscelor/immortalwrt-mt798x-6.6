@@ -1,0 +1,300 @@
+diff --git a/mt_wifi/embedded/ap/ap_cfg.c b/mt_wifi/embedded/ap/ap_cfg.c
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -3437,10 +3437,140 @@ static struct {
+  * @code AP RX IOCTL
+  */
+ 
++#ifdef DOT11R_FT_SUPPORT
++/* FT_DIAG_BEGIN */
++struct ft_diag_snapshot {
++	unsigned int online, authorized, ft, ft_psk, ft_reassoc;
++	unsigned int ft_prior, ft_unknown, cache_live, cache_due;
++};
++
++static void ft_diag_clients(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++			    UINT32 epoch, struct ft_diag_snapshot *s)
++{
++	unsigned int i;
++
++	/* 只读取当前 BSS 的表项。锁内不记录日志、不访问缓存、不保留条目指针。 */
++	NdisAcquireSpinLock(&pAd->MacTabLock);
++	for (i = 0; i < MAX_LEN_OF_MAC_TABLE; i++) {
++		MAC_TABLE_ENTRY *entry = &pAd->MacTab.Content[i];
++		STA_TR_ENTRY *tr;
++		UINT16 idx;
++		UINT32 akm, stamp;
++
++		if (!IS_ENTRY_CLIENT(entry) || entry->wdev != wdev ||
++		    READ_ONCE(entry->Sst) != SST_ASSOC)
++			continue;
++		s->online++;
++		idx = entry->tr_tb_idx;
++		if (!IS_TR_WCID_VALID(pAd, idx))
++			continue;
++		tr = &pAd->tr_ctl.tr_entry[idx];
++		if (tr->wdev != wdev || tr->wcid != entry->wcid ||
++		    READ_ONCE(tr->PortSecured) != WPA_802_1X_PORT_SECURED)
++			continue;
++		s->authorized++;
++		akm = READ_ONCE(entry->SecConfig.AKMMap);
++		if (!IS_FT_RSN_STA(entry) ||
++		    !(IS_AKM_FT_WPA2PSK(akm) || IS_AKM_FT_WPA2(akm) ||
++		      IS_AKM_FT_SAE_SHA256(akm) || IS_AKM_FT_WPA2_SHA384(akm)))
++			continue;
++		s->ft++;
++		if (IS_AKM_FT_WPA2PSK(akm))
++			s->ft_psk++;
++		if (READ_ONCE(entry->IsReassocSta))
++			s->ft_reassoc++;
++		stamp = READ_ONCE(entry->ft_assoc_stamp);
++		if (!epoch || !stamp || stamp - 1U > epoch)
++			s->ft_unknown++;
++		else if (stamp - 1U < epoch)
++			s->ft_prior++;
++	}
++	NdisReleaseSpinLock(&pAd->MacTabLock);
++}
++
++/* 仅统计缓存槽的有效标志和时间，不按终端关联两张表，也不刷新有效期。 */
++static void ft_diag_cache(RTMP_ADAPTER *pAd, unsigned int apidx,
++			  struct ft_diag_snapshot *s)
++{
++	ULONG now, period = READ_ONCE(pAd->ApCfg.MBSSID[apidx].PMKCachePeriod);
++	unsigned int i;
++
++	NdisGetSystemUpTime(&now);
++	for (i = 0; i < MAX_PMKID_COUNT; i++) {
++		PAP_BSSID_INFO slot = &pAd->ApCfg.PMKIDCache.BSSIDInfo[i];
++		ULONG refreshed;
++
++		if (!READ_ONCE(slot->Valid) || !READ_ONCE(slot->is_ft) ||
++		    READ_ONCE(slot->Mbssidx) != apidx)
++			continue;
++		refreshed = READ_ONCE(slot->RefreshTime);
++		if (RTMP_TIME_AFTER(now, refreshed + period))
++			s->cache_due++;
++		else
++			s->cache_live++;
++	}
++}
++
++static INT Show_Ft_Diag(RTMP_ADAPTER *pAd, RTMP_STRING *arg,
++			RTMP_IOCTL_INPUT_STRUCT *wrq)
++{
++	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
++	struct ft_diag_counters *d = &pAd->ApCfg.FtTab.diag;
++	struct ft_diag_snapshot s = {0};
++	struct wifi_dev *wdev;
++	unsigned int apidx, epoch;
++	char buf[640];
++	int len;
++
++	wrq->u.data.length = 0;
++	if (arg || !obj || !wrq->u.data.pointer ||
++	    (obj->ioctl_if_type != INT_MAIN && obj->ioctl_if_type != INT_MBSSID))
++		return FALSE;
++	apidx = obj->ioctl_if;
++	if (apidx >= pAd->ApCfg.BssidNum || !VALID_MBSS(pAd, apidx))
++		return FALSE;
++	wdev = &pAd->ApCfg.MBSSID[apidx].wdev;
++	if (!wdev->if_dev || !wdev->FtCfg.FtCapFlag.Dot11rFtEnable ||
++	    strncmp(wrq->ifr_ifrn.ifrn_name, RTMP_OS_NETDEV_GET_DEVNAME(wdev->if_dev), IFNAMSIZ))
++		return FALSE;
++
++	epoch = atomic_read(&d->epoch);
++	ft_diag_clients(pAd, wdev, epoch, &s);
++	ft_diag_cache(pAd, apidx, &s);
++	if (epoch != (unsigned int)atomic_read(&d->epoch))
++		return FALSE;
++
++	/* drv_ 字段是同一适配器的累计次数，双频共用时不可相加。 */
++	len = snprintf(buf, sizeof(buf),
++		"\nft_diag v=1 online=%u authorized=%u ft=%u ft_psk=%u ft_reassoc=%u"
++		" ft_prior=%u ft_unknown=%u cache_live=%u cache_due=%u"
++		" drv_epoch=%u drv_assoc=%u drv_reassoc=%u drv_expired=%u"
++		" drv_req=%u drv_no_sta=%u drv_no_cache=%u drv_no_initial=%u"
++		" drv_lookup_ok=%u drv_query=%u drv_reply=%u\n",
++		s.online, s.authorized, s.ft, s.ft_psk, s.ft_reassoc,
++		s.ft_prior, s.ft_unknown, s.cache_live, s.cache_due,
++		epoch, (unsigned int)atomic_read(&d->assoc),
++		(unsigned int)atomic_read(&d->reassoc), (unsigned int)atomic_read(&d->expired),
++		(unsigned int)atomic_read(&d->req), (unsigned int)atomic_read(&d->no_sta),
++		(unsigned int)atomic_read(&d->no_cache), (unsigned int)atomic_read(&d->no_initial),
++		(unsigned int)atomic_read(&d->lookup_ok), (unsigned int)atomic_read(&d->query),
++		(unsigned int)atomic_read(&d->reply));
++	if (len <= 0 || len >= (int)sizeof(buf) ||
++	    copy_to_user(wrq->u.data.pointer, buf, len + 1))
++		return FALSE;
++	wrq->u.data.length = len + 1;
++	return TRUE;
++}
++/* FT_DIAG_END */
++#endif /* DOT11R_FT_SUPPORT */
++
+ static struct {
+ 	RTMP_STRING *name;
+ 	INT (*rx_proc)(RTMP_ADAPTER *pAd, RTMP_STRING *arg, RTMP_IOCTL_INPUT_STRUCT *wrq);
+ } *PRTMP_PRIVATE_RX_PROC, RTMP_PRIVATE_RX_SUPPORT_PROC[] = {
++#ifdef DOT11R_FT_SUPPORT
++	{"ft_diag",       Show_Ft_Diag},
++#endif
+ 	{"stat",          Show_Rx_Statistic},
+ 	{"vector",      Set_Rx_Vector_Control},
+ 	{NULL,}
+@@ -4953,6 +5083,11 @@ INT RTMPAPSetInformation(
+ 		if (copy_from_user(&IappPid, wrq->u.data.pointer, wrq->u.data.length))
+ 			Status = -EFAULT;
+ 		else {
++#ifdef DOT11R_FT_SUPPORT
++			/* 同一个 IAPP 会按接口重复登记。这里只识别 PID 变化，不代表服务已就绪。 */
++			if (IappPid && IappPid != pObj->IappPid_nr)
++				atomic_inc(&pAd->ApCfg.FtTab.diag.epoch);
++#endif
+ 			RTMP_GET_OS_PID(pObj->IappPid, IappPid);
+ 			pObj->IappPid_nr = IappPid;
+ 			MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO, "RT_SET_APD_PID::(IappPid=%u)\n", IappPid);
+diff --git a/mt_wifi/embedded/ap/ap_ftkd.c b/mt_wifi/embedded/ap/ap_ftkd.c
+--- a/mt_wifi/embedded/ap/ap_ftkd.c
++++ b/mt_wifi/embedded/ap/ap_ftkd.c
+@@ -557,6 +557,21 @@ VOID TYPE_FUNC FT_KDP_EventInform(
+ 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+ 					  "ap_ftkd> Send a command (MBSS%d, Frame Len%d) to IAPP daemon.\n",
+ 					  ApIdx, FrameLen);
++			/* 只统计实际提交给本机网络栈的通知，不能当作 wapp 已处理。 */
++			switch (EventId) {
++			case FT_KDP_SIG_FT_ASSOCIATION:
++				atomic_inc(&pAd->ApCfg.FtTab.diag.assoc);
++				break;
++			case FT_KDP_SIG_FT_REASSOCIATION:
++				atomic_inc(&pAd->ApCfg.FtTab.diag.reassoc);
++				break;
++			case FT_KDP_SIG_KEY_REQ_AUTO:
++				atomic_inc(&pAd->ApCfg.FtTab.diag.query);
++				break;
++			case FT_KDP_SIG_KEY_RSP_AUTO:
++				atomic_inc(&pAd->ApCfg.FtTab.diag.reply);
++				break;
++			}
+ 			/* pass this packet to upper layer */
+ 			announce_802_3_packet(pAd, pPktComm, OPMODE_AP);
+ 		} else {
+@@ -650,6 +665,7 @@ BOOLEAN TYPE_FUNC FT_KDP_KeyRequestToUs(
+ 	UINT32 ApIdx = BSS0;
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 
++	atomic_inc(&pAd->ApCfg.FtTab.diag.req);
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+ 			 "ap_ftkd>  Key Req from Peer IP = %d.%d.%d.%d!\n",
+ 			  (htonl(PeerIP) >> 24) & 0xFF, (htonl(PeerIP) >> 16) & 0xFF, (htonl(PeerIP) >> 8) & 0xFF, (htonl(PeerIP) & 0xFF));
+@@ -703,14 +719,16 @@ BOOLEAN TYPE_FUNC FT_KDP_KeyRequestToUs(
+ 
+ 		pEntry = MacTableLookup(pAd, pEvtKeyReq->MacAddr);
+ 
+-		if (!pEntry)
++		if (!pEntry) {
++			atomic_inc(&pAd->ApCfg.FtTab.diag.no_sta);
+ 			return FALSE;
+-		else
+-			ApIdx = pEntry->func_tb_idx;
++		}
++		ApIdx = pEntry->func_tb_idx;
+ 
+ 		/* calculate the PMK-R1 Key for the station vs. the AP */
+ 		if (FT_QueryKeyInfoForKDP(pAd, ApIdx, pEvtKeyReq) == FALSE)
+ 			return FALSE;
++		atomic_inc(&pAd->ApCfg.FtTab.diag.lookup_ok);
+ 
+ 		hex_dump_with_cat_and_lvl("FT_KDP_KeyRequestToUs r0 name", pEvtKeyReq->KeyInfo.PMKR0Name,
+ 					FT_KDP_WPA_NAME_MAX_SIZE, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_WARN);
+diff --git a/mt_wifi/embedded/ap/ap_sec.c b/mt_wifi/embedded/ap/ap_sec.c
+--- a/mt_wifi/embedded/ap/ap_sec.c
++++ b/mt_wifi/embedded/ap/ap_sec.c
+@@ -1261,8 +1261,13 @@ VOID RTMPMaintainPMKIDCache(
+ 
+ 		if ((pBssInfo->Valid)
+ 			&& /*((Now - pBssInfo->RefreshTime) >= pMbss->PMKCachePeriod)*/
+-			(RTMP_TIME_AFTER(Now, (pBssInfo->RefreshTime + pAd->ApCfg.MBSSID[pBssInfo->Mbssidx].PMKCachePeriod))))
++			(RTMP_TIME_AFTER(Now, (pBssInfo->RefreshTime + pAd->ApCfg.MBSSID[pBssInfo->Mbssidx].PMKCachePeriod)))) {
++#ifdef DOT11R_FT_SUPPORT
++			if (pBssInfo->is_ft)
++				atomic_inc(&pAd->ApCfg.FtTab.diag.expired);
++#endif
+ 			RTMPDeletePMKIDCache(&pAd->ApCfg.PMKIDCache, pBssInfo->Mbssidx, i);
++		}
+ 	}
+ }
+ 
+diff --git a/mt_wifi/embedded/common/ft.c b/mt_wifi/embedded/common/ft.c
+--- a/mt_wifi/embedded/common/ft.c
++++ b/mt_wifi/embedded/common/ft.c
+@@ -1780,6 +1780,7 @@ BOOLEAN FT_QueryKeyInfoForKDP(
+ 	CacheIdx = RTMPSearchPMKIDCache(&pAd->ApCfg.PMKIDCache, ApIdx, pEvtKeyReq->MacAddr, TRUE);
+ 
+ 	if (CacheIdx == INVALID_PMKID_IDX) {
++		atomic_inc(&pAd->ApCfg.FtTab.diag.no_cache);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "The PMKR0 doesn't exist for "MACSTR"\n",
+ 				 MAC2STR(pEvtKeyReq->MacAddr));
+ 		return FALSE;
+@@ -1797,6 +1798,7 @@ BOOLEAN FT_QueryKeyInfoForKDP(
+ 	pR1khEntry = FT_R1khEntryTabLookup(pAd, OriPMKR1Name);
+ 
+ 	if (pR1khEntry == NULL) {
++		atomic_inc(&pAd->ApCfg.FtTab.diag.no_initial);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "No initial association information 2 for "MACSTR"\n",
+ 				 MAC2STR(pEvtKeyReq->MacAddr));
+ 		return FALSE;
+diff --git a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -2987,6 +2987,11 @@ assoc_post:
+ 
+ 	/*is status is success ,update STARec*/
+ 	if (StatusCode == MLME_SUCCESS && (pEntry->Sst == SST_ASSOC)) {
++#ifdef DOT11R_FT_SUPPORT
++		/* 同一表项可能重新关联，不能沿用上一次连接的代次。 */
++		WRITE_ONCE(pEntry->ft_assoc_stamp,
++			   (UINT32)atomic_read(&pAd->ApCfg.FtTab.diag.epoch) + 1U);
++#endif
+ 		if (wdev_do_conn_act(pEntry->wdev, pEntry) != TRUE) {
+ 			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 					 "connect action fail!!\n");
+diff --git a/mt_wifi/embedded/include/ft_cmm.h b/mt_wifi/embedded/include/ft_cmm.h
+--- a/mt_wifi/embedded/include/ft_cmm.h
++++ b/mt_wifi/embedded/include/ft_cmm.h
+@@ -259,7 +259,23 @@ typedef struct __FT_R1KH_ENTRY {
+ 	UINT8 StaMac[6];
+ } FT_R1HK_ENTRY, *PFT_R1HK_ENTRY;
+ 
++/* 仅记录适配器上的生命周期和事件次数，不保存客户端标识或认证内容。 */
++struct ft_diag_counters {
++	atomic_t epoch;
++	atomic_t assoc;
++	atomic_t reassoc;
++	atomic_t expired;
++	atomic_t req;
++	atomic_t no_sta;
++	atomic_t no_cache;
++	atomic_t no_initial;
++	atomic_t lookup_ok;
++	atomic_t query;
++	atomic_t reply;
++};
++
+ typedef struct __FT_TAB {
++	struct ft_diag_counters diag;
+ 	/* KDP. */
+ 	PVOID pFT_KDP_Ctrl_BK;
+ 	NDIS_SPIN_LOCK FT_KdpLock;
+diff --git a/mt_wifi/embedded/include/rtmp.h b/mt_wifi/embedded/include/rtmp.h
+--- a/mt_wifi/embedded/include/rtmp.h
++++ b/mt_wifi/embedded/include/rtmp.h
+@@ -4829,6 +4829,8 @@ typedef struct _MAC_TABLE_ENTRY {
+ 
+ 
+ #ifdef DOT11R_FT_SUPPORT
++	/* 关联时观察到的 IAPP 代次加一，零表示没有记录。 */
++	UINT32 ft_assoc_stamp;
+ 	FT_MDIE_INFO MdIeInfo;
+ 	FT_FTIE_INFO FtIeInfo;
+ 
