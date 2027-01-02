@@ -1,0 +1,348 @@
+Subject: [PATCH] net: dsa: mt7531: share host FDB entries across AX3000T CPU ports
+
+The two CPU ports carry disjoint sets of external ports. DSA tracks
+references by CPU port but a single MT7531 IVL key holds the destination
+bitmap for both. Keep the live owners under reg_mutex, handle replacements
+and leave the user's ingress matrices, MDB and offload paths intact.
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -4,8 +4,10 @@
+  * Copyright (C) 2017 Sean Wang <sean.wang@mediatek.com>
+  */
+ #include <linux/etherdevice.h>
++#include <linux/hashtable.h>
+ #include <linux/if_bridge.h>
+ #include <linux/iopoll.h>
++#include <linux/jhash.h>
+ #include <linux/mdio.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+@@ -21,6 +23,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/gpio/driver.h>
+ #include <net/dsa.h>
++#include <net/net_namespace.h>
+ 
+ #include "mt7530.h"
+ 
+@@ -330,13 +333,9 @@
+ }
+ 
+ static void
+-mt7530_fdb_write(struct mt7530_priv *priv, u16 vid,
+-		 u8 port_mask, const u8 *mac,
+-		 u8 aging, u8 type)
+-{
+-	u32 reg[3] = { 0 };
+-	int i;
+-
++mt7530_fdb_pack(u32 *reg, u16 vid, u8 port_mask, const u8 *mac,
++		u8 aging, u8 type)
++{
+ 	reg[1] |= vid & CVID_MASK;
+ 	reg[1] |= ATA2_IVL;
+ 	reg[1] |= ATA2_FID(FID_BRIDGED);
+@@ -353,6 +352,17 @@
+ 	reg[0] |= mac[2] << MAC_BYTE_2;
+ 	reg[0] |= mac[1] << MAC_BYTE_1;
+ 	reg[0] |= mac[0] << MAC_BYTE_0;
++}
++
++static void
++mt7530_fdb_write(struct mt7530_priv *priv, u16 vid,
++		 u8 port_mask, const u8 *mac,
++		 u8 aging, u8 type)
++{
++	u32 reg[3] = { 0 };
++	int i;
++
++	mt7530_fdb_pack(reg, vid, port_mask, mac, aging, type);
+ 
+ 	/* Write array into the ARL table */
+ 	for (i = 0; i < 3; i++)
+@@ -1505,21 +1515,208 @@
+ 	mutex_unlock(&priv->reg_mutex);
+ }
+ 
++/* DSA counts a bridge host address separately on each CPU port. MT7531
++ * instead has one IVL entry per (MAC, VID). Keep only the owners for which
++ * DSA has actually issued an add, starting with the first bridge member.
++ * Never import a learned port from the hardware forwarding table.
++ */
++struct mt7531_fdb_owner {
++	struct hlist_node node;
++	u8 addr[ETH_ALEN];
++	u16 vid;
++	u8 ports;
++	unsigned int netns;
++	int ifindex;
++};
++
++struct mt7531_bridge_fdb {
++	DECLARE_HASHTABLE(owners, 6);
++};
++
++static void mt7531_fdb_teardown(struct dsa_switch *ds)
++{
++	struct mt7530_priv *priv = ds->priv;
++	struct mt7531_fdb_owner *entry;
++	struct hlist_node *tmp;
++	unsigned int bucket;
++
++	if (!priv->bridge_fdb)
++		return;
++
++	mutex_lock(&priv->reg_mutex);
++	hash_for_each_safe(priv->bridge_fdb->owners, bucket, tmp, entry, node) {
++		hash_del(&entry->node);
++		kfree(entry);
++	}
++	mutex_unlock(&priv->reg_mutex);
++}
++
++/* Serialize the entire ARL transaction, including its staging registers.
++ * The switch regmap uses external MDIO locking. Never issue ATC after a
++ * failed key write, or commit the software state on a failed transfer.
++ */
++static int
++mt7531_bridge_fdb_xfer(struct mt7530_priv *priv, const u8 *addr, u16 vid,
++		      u8 ports, u32 *result)
++{
++	u32 cmd = result ? MT7530_FDB_READ : MT7530_FDB_WRITE;
++	u32 words[3] = {};
++	u32 val;
++	int i, ret;
++
++	mt7530_fdb_pack(words, vid, ports, addr, -1,
++			ports ? STATIC_ENT : STATIC_EMP);
++
++	mt7530_mutex_lock(priv);
++	for (i = 0; i < ARRAY_SIZE(words); i++) {
++		ret = mt7530_mii_write(priv, MT7530_ATA1 + i * 4, words[i]);
++		if (ret)
++			goto out;
++	}
++	ret = mt7530_mii_write(priv, MT7530_ATC, ATC_BUSY | cmd);
++	if (ret)
++		goto out;
++
++	ret = regmap_read_poll_timeout(priv->regmap, MT7530_ATC, val,
++				       !(val & ATC_BUSY), 20, 20000);
++	if (ret)
++		goto out;
++	if (val & ATC_INVALID) {
++		ret = result ? -ENOENT : -EIO;
++		goto out;
++	}
++	if (result)
++		ret = regmap_read(priv->regmap, MT7530_ATRD, result);
++out:
++	mt7530_mutex_unlock(priv);
++	return ret;
++}
++
++/* Called with reg_mutex held. Do not take another DSA port's FDB lock.
++ * A new user-port destination replaces the host (and vice versa). A late
++ * delete for a superseded destination must not erase its replacement.
++ */
++static int
++mt7531_bridge_fdb_update(struct mt7530_priv *priv, int port, const u8 *addr,
++			 u16 vid, const struct net_device *br, bool add)
++{
++	struct mt7531_bridge_fdb *table = priv->bridge_fdb;
++	struct mt7531_fdb_owner *entry, *owner = NULL;
++	unsigned int netns = dev_net(br)->ns.inum;
++	bool cpu = dsa_is_cpu_port(priv->ds, port);
++	u32 key = jhash(addr, ETH_ALEN, vid);
++	u8 ports = BIT(port);
++	u32 data;
++	int ret;
++
++	lockdep_assert_held(&priv->reg_mutex);
++	hash_for_each_possible(table->owners, entry, node, key) {
++		if (entry->vid == vid &&
++		    ether_addr_equal_unaligned(entry->addr, addr)) {
++			owner = entry;
++			break;
++		}
++	}
++
++	/* Non-isolating DSA drivers get db.bridge.num == 0. Do not join
++	 * CPU ports from different bridges sharing an IVL key.
++	 */
++	if (owner && (owner->netns != netns || owner->ifindex != br->ifindex)) {
++		if (add)
++			return -EEXIST;
++		/* Shared CPU references can be folded across bridges by
++		 * DSA. Its last put may therefore arrive via a different br.
++		 */
++		if (!cpu)
++			return 0;
++	}
++
++	if (add) {
++		if (owner && cpu &&
++		    dsa_is_cpu_port(priv->ds, __ffs(owner->ports)))
++			ports |= owner->ports;
++	} else {
++		if (!owner || !(owner->ports & BIT(port)))
++			return 0;
++
++		/* A station may already have moved to a hardware-learned
++		 * port without a corresponding user-port add callback.
++		 */
++		ports = owner->ports & ~BIT(port);
++		ret = mt7531_bridge_fdb_xfer(priv, addr, vid, 0, &data);
++		if (ret && ret != -ENOENT)
++			return ret;
++		if (ret == -ENOENT) {
++			/* Restore any remaining owner after a hardware flush. */
++			if (!ports)
++				goto forget;
++		} else if (((data >> ENT_STATUS) & ENT_STATUS_MASK) != STATIC_ENT ||
++			   ((data >> PORT_MAP) & PORT_MAP_MASK) != owner->ports) {
++			/* The key now belongs to someone else. */
++			goto forget;
++		}
++	}
++
++	entry = owner;
++	if (!entry) {
++		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++		if (!entry)
++			return -ENOMEM;
++		memcpy(entry->addr, addr, ETH_ALEN);
++		entry->vid = vid;
++		entry->netns = netns;
++		entry->ifindex = br->ifindex;
++	}
++
++	ret = mt7531_bridge_fdb_xfer(priv, addr, vid, ports, NULL);
++	if (ret) {
++		if (!owner)
++			kfree(entry);
++		return ret;
++	}
++	if (!ports)
++		goto forget;
++
++	entry->ports = ports;
++	if (!owner)
++		hash_add(table->owners, &entry->node, key);
++	return 0;
++
++forget:
++	hash_del(&owner->node);
++	kfree(owner);
++	return 0;
++}
++
++static int
++mt7530_port_fdb_update(struct dsa_switch *ds, int port,
++		       const unsigned char *addr, u16 vid,
++		       struct dsa_db db, bool add)
++{
++	struct mt7530_priv *priv = ds->priv;
++	int ret;
++
++	mutex_lock(&priv->reg_mutex);
++	if (priv->bridge_fdb && db.type == DSA_DB_BRIDGE &&
++	    db.bridge.dev && is_unicast_ether_addr(addr)) {
++		ret = mt7531_bridge_fdb_update(priv, port, addr, vid,
++					       db.bridge.dev, add);
++	} else {
++		mt7530_fdb_write(priv, vid, BIT(port), addr, -1,
++				 add ? STATIC_ENT : STATIC_EMP);
++		ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
++	}
++	mutex_unlock(&priv->reg_mutex);
++
++	return ret;
++}
++
+ static int
+ mt7530_port_fdb_add(struct dsa_switch *ds, int port,
+ 		    const unsigned char *addr, u16 vid,
+ 		    struct dsa_db db)
+ {
+-	struct mt7530_priv *priv = ds->priv;
+-	int ret;
+-	u8 port_mask = BIT(port);
+-
+-	mutex_lock(&priv->reg_mutex);
+-	mt7530_fdb_write(priv, vid, port_mask, addr, -1, STATIC_ENT);
+-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+-	mutex_unlock(&priv->reg_mutex);
+-
+-	return ret;
++	return mt7530_port_fdb_update(ds, port, addr, vid, db, true);
+ }
+ 
+ static int
+@@ -1527,16 +1724,7 @@
+ 		    const unsigned char *addr, u16 vid,
+ 		    struct dsa_db db)
+ {
+-	struct mt7530_priv *priv = ds->priv;
+-	int ret;
+-	u8 port_mask = BIT(port);
+-
+-	mutex_lock(&priv->reg_mutex);
+-	mt7530_fdb_write(priv, vid, port_mask, addr, -1, STATIC_EMP);
+-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+-	mutex_unlock(&priv->reg_mutex);
+-
+-	return ret;
++	return mt7530_port_fdb_update(ds, port, addr, vid, db, false);
+ }
+ 
+ static int
+@@ -2515,6 +2703,21 @@
+ {
+ 	struct mt7530_priv *priv = ds->priv;
+ 	int ret, i;
++
++	/* Limit the workaround to the tested dual-conduit board. The
++	 * single-GMAC control, AN8855 and other machines use the old path.
++	 */
++	if (priv->id == ID_MT7531 && dsa_is_cpu_port(ds, 5) &&
++	    dsa_is_cpu_port(ds, 6) &&
++	    of_machine_is_compatible("xiaomi,mi-router-ax3000t") &&
++	    !priv->bridge_fdb) {
++		priv->bridge_fdb = devm_kzalloc(priv->dev,
++						sizeof(*priv->bridge_fdb),
++						GFP_KERNEL);
++		if (!priv->bridge_fdb)
++			return -ENOMEM;
++		hash_init(priv->bridge_fdb->owners);
++	}
+ 
+ 	ds->assisted_learning_on_cpu_port = true;
+ 	ds->mtu_enforcement_ingress = true;
+@@ -3154,6 +3357,7 @@
+ const struct dsa_switch_ops mt7530_switch_ops = {
+ 	.get_tag_protocol	= mtk_get_tag_protocol,
+ 	.setup			= mt753x_setup,
++	.teardown		= mt7531_fdb_teardown,
+ 	.preferred_default_local_cpu_port = mt753x_preferred_default_local_cpu_port,
+ 	.get_strings		= mt7530_get_strings,
+ 	.get_ethtool_stats	= mt7530_get_ethtool_stats,
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -798,6 +798,7 @@
+  * @irq_enable:		IRQ enable bits, synced to SYS_INT_EN
+  * @create_sgmii:	Pointer to function creating SGMII PCS instance(s)
+  * @active_cpu_ports:	Holding the active CPU ports
++ * @bridge_fdb:		Static bridge owners for dual-CPU MT7531, under reg_mutex
+  * @mdiodev:		The pointer to the MDIO device structure
+  */
+ struct mt7530_priv {
+@@ -825,6 +826,7 @@
+ 	u32 irq_enable;
+ 	int (*create_sgmii)(struct mt7530_priv *priv);
+ 	u8 active_cpu_ports;
++	struct mt7531_bridge_fdb *bridge_fdb;
+ 	struct mdio_device *mdiodev;
+ };
+ 
