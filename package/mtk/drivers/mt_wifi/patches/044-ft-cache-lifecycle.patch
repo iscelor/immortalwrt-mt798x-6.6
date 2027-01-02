@@ -1,0 +1,663 @@
+Subject: [PATCH] mt_wifi: synchronize per-BSS cache periods and expose FT lifecycle counters
+
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -3562,6 +3562,86 @@
+ 	return TRUE;
+ }
+ /* FT_DIAG_END */
++
++/* FT_CACHE_BEGIN */
++static INT Show_Ft_Cache(RTMP_ADAPTER *pAd, RTMP_STRING *arg,
++			 RTMP_IOCTL_INPUT_STRUCT *wrq)
++{
++	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
++	struct ft_cache_stats *s = &pAd->ApCfg.FtTab.cache_stats;
++	struct ft_diag_counters *d = &pAd->ApCfg.FtTab.diag;
++	BSS_STRUCT *bss;
++	ULONG now, period, configured, min_ticks;
++	unsigned int i, idx, epoch, live = 0, due = 0;
++	char buf[640];
++	int len;
++
++	wrq->u.data.length = 0;
++	if (arg || !obj || !wrq->u.data.pointer ||
++	    (obj->ioctl_if_type != INT_MAIN && obj->ioctl_if_type != INT_MBSSID))
++		return FALSE;
++	idx = obj->ioctl_if;
++	if (idx >= pAd->ApCfg.BssidNum || !VALID_MBSS(pAd, idx))
++		return FALSE;
++	bss = &pAd->ApCfg.MBSSID[idx];
++	if (!bss->wdev.if_dev || !bss->wdev.FtCfg.FtCapFlag.Dot11rFtEnable ||
++	    strncmp(wrq->ifr_ifrn.ifrn_name,
++		    RTMP_OS_NETDEV_GET_DEVNAME(bss->wdev.if_dev), IFNAMSIZ))
++		return FALSE;
++
++	epoch = atomic_read(&d->epoch);
++	period = READ_ONCE(bss->PMKCachePeriod);
++	configured = READ_ONCE(bss->wdev.SecConfig.PMKCachePeriod);
++	min_ticks = period;
++	NdisGetSystemUpTime(&now);
++	for (i = 0; i < MAX_PMKID_COUNT; i++) {
++		PAP_BSSID_INFO slot = &pAd->ApCfg.PMKIDCache.BSSIDInfo[i];
++		ULONG age, usable;
++
++		if (!READ_ONCE(slot->Valid) || !READ_ONCE(slot->is_ft) ||
++		    READ_ONCE(slot->Mbssidx) != idx)
++			continue;
++		age = now - READ_ONCE(slot->RefreshTime);
++		usable = READ_ONCE(pAd->ApCfg.FtPeriodAtAdd[i]);
++		if (usable > period)
++			usable = period;
++		if (age >= usable || usable - age < OS_HZ) {
++			due++;
++			continue;
++		}
++		live++;
++		if (usable - age < min_ticks)
++			min_ticks = usable - age;
++	}
++	if (epoch != (unsigned int)atomic_read(&d->epoch) ||
++	    period != READ_ONCE(bss->PMKCachePeriod))
++		return FALSE;
++
++#define FT_STAT(field) ((unsigned int)atomic_read(&s->field))
++	len = snprintf(buf, sizeof(buf),
++		"\nft_cache v=1 cfg_s=%lu effective_s=%lu r0_live=%u r0_due=%u min_s=%lu"
++		" drv_epoch=%u drv_new=%u drv_renew=%u drv_evict=%u"
++		" drv_exp_online=%u drv_exp_other=%u drv_src_due=%u"
++		" drv_r1_used=%lu drv_r1_add=%u drv_r1_full=%u drv_r1_nomem=%u"
++		" drv_r1_expired=%u drv_target_miss=%u drv_target_hit=%u"
++		" drv_rsp_zero=%u drv_rsp_failed=%u drv_rsp_ok=%u drv_psk_due=%u\n",
++		(unsigned long)(configured / OS_HZ), (unsigned long)(period / OS_HZ),
++		live, due, (unsigned long)(live ? min_ticks / OS_HZ : 0),
++		epoch, FT_STAT(created), FT_STAT(renewed), FT_STAT(evicted),
++		FT_STAT(expired_online), FT_STAT(expired_other), FT_STAT(source_due),
++		(unsigned long)READ_ONCE(pAd->ApCfg.FtTab.FT_R1khEntryTabSize),
++		FT_STAT(r1_added), FT_STAT(r1_full), FT_STAT(r1_nomem),
++		FT_STAT(r1_expired), FT_STAT(target_miss), FT_STAT(target_hit),
++		FT_STAT(rsp_zero), FT_STAT(rsp_failed), FT_STAT(rsp_installed),
++		FT_STAT(r1_psk_due));
++#undef FT_STAT
++	if (len <= 0 || len >= (int)sizeof(buf) ||
++	    copy_to_user(wrq->u.data.pointer, buf, len + 1))
++		return FALSE;
++	wrq->u.data.length = len + 1;
++	return TRUE;
++}
++/* FT_CACHE_END */
+ #endif /* DOT11R_FT_SUPPORT */
+ 
+ static struct {
+@@ -3570,6 +3650,7 @@
+ } *PRTMP_PRIVATE_RX_PROC, RTMP_PRIVATE_RX_SUPPORT_PROC[] = {
+ #ifdef DOT11R_FT_SUPPORT
+ 	{"ft_diag",       Show_Ft_Diag},
++	{"ft_cache",      Show_Ft_Cache},
+ #endif
+ 	{"stat",          Show_Rx_Statistic},
+ 	{"vector",      Set_Rx_Vector_Control},
+@@ -14657,13 +14738,18 @@
+ 	IN	PRTMP_ADAPTER	pAd,
+ 	IN	RTMP_STRING *arg)
+ {
+-	POS_COOKIE	pObj = (POS_COOKIE) pAd->OS_Cookie;
+-	UCHAR		apidx = pObj->ioctl_if;
+-	UINT32 val = os_str_tol(arg, 0, 10);
+-
+-	pAd->ApCfg.MBSSID[apidx].PMKCachePeriod = val * 60 * OS_HZ;
+-	MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO, "I/F(ra%d) Set_AP_PMKCachePeriod_Proc=%ld\n",
+-			 apidx, pAd->ApCfg.MBSSID[apidx].PMKCachePeriod);
++	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
++	unsigned int idx;
++	ULONG ticks;
++
++	if (!obj || (obj->ioctl_if_type != INT_MAIN &&
++		     obj->ioctl_if_type != INT_MBSSID))
++		return FALSE;
++	idx = obj->ioctl_if;
++	if (idx >= pAd->ApCfg.BssidNum || !VALID_MBSS(pAd, idx) ||
++	    !mtk_pmk_parse_minutes(arg, &ticks))
++		return FALSE;
++	mtk_pmk_set_period(&pAd->ApCfg.MBSSID[idx], ticks);
+ 	return TRUE;
+ }
+ 
+@@ -17786,7 +17872,7 @@
+ 			else
+ 				RT_HMAC_SHA1(pKey->KeyMaterial, LEN_PMK, PMK_key, 20, digest, SHA1_DIGEST_SIZE);
+ 			NdisMoveMemory(macaddr, pKey->addr, MAC_ADDR_LEN);
+-			RTMPAddPMKIDCache(&pAd->ApCfg.PMKIDCache,
++			RTMPAddPMKIDCache(pAd,
+ 					  apidx,
+ 					  macaddr,
+ 					  digest,
+@@ -26211,7 +26297,7 @@
+ 
+ 	/* add one entry in pmk cache */
+ 	if ((pObj->ioctl_if_type == INT_MBSSID)  || (pObj->ioctl_if_type == INT_MAIN)) {
+-		RTMPAddPMKIDCache(&pAd->ApCfg.PMKIDCache,
++		RTMPAddPMKIDCache(pAd,
+ 				apidx,
+ 				pmk_data->supplicant_addr,
+ 				pmk_data->pmkid,
+--- a/mt_wifi/embedded/ap/ap_sec.c
++++ b/mt_wifi/embedded/ap/ap_sec.c
+@@ -1104,7 +1104,7 @@
+ }
+ 
+ INT RTMPAddPMKIDCache(
+-	IN NDIS_AP_802_11_PMKID * pPMKIDCache,
++	IN PRTMP_ADAPTER pAd,
+ 	IN INT apidx,
+ 	IN UCHAR *pAddr,
+ 	IN UCHAR *PMKID,
+@@ -1113,10 +1113,24 @@
+ 	IN UINT8 pmk_len)
+ {
+ 	INT i, CacheIdx;
++	NDIS_AP_802_11_PMKID *pPMKIDCache = &pAd->ApCfg.PMKIDCache;
++#ifdef DOT11R_FT_SUPPORT
++	struct ft_cache_stats *stats = &pAd->ApCfg.FtTab.cache_stats;
++#endif
++
++	if (apidx < 0 || apidx >= MAX_BEACON_NUM)
++		return INVALID_PMKID_IDX;
++#ifdef DOT11R_FT_SUPPORT
++	NdisAcquireSpinLock(&pAd->ApCfg.FtCacheLock);
++#endif
+ 	/* Update PMKID status */
+ 	CacheIdx = RTMPSearchPMKIDCache(pPMKIDCache, apidx, pAddr, is_ft);
+ 
+ 	if (CacheIdx != INVALID_PMKID_IDX) {
++#ifdef DOT11R_FT_SUPPORT
++		if (is_ft)
++			atomic_inc(&stats->renewed);
++#endif
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 				 "%s(): cache found and renew it(%d)\n",
+ 				 __func__, CacheIdx);
+@@ -1124,6 +1138,10 @@
+ 		ULONG ts = 0;
+ 		INT old_entry = 0;
+ 
++#ifdef DOT11R_FT_SUPPORT
++		if (is_ft)
++			atomic_inc(&stats->created);
++#endif
+ 		/* Add a new PMKID */
+ 		for (i = 0; i < MAX_PMKID_COUNT; i++) {
+ 			if (pPMKIDCache->BSSIDInfo[i].Valid == FALSE) {
+@@ -1138,19 +1156,31 @@
+ 
+ 		if (i == MAX_PMKID_COUNT) {
+ 			CacheIdx = old_entry;
++#ifdef DOT11R_FT_SUPPORT
++			if (pPMKIDCache->BSSIDInfo[CacheIdx].is_ft)
++				atomic_inc(&stats->evicted);
++#endif
+ 			MTWF_LOG(DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_WARN,
+ 					 ("%s():Cache full, replace oldest(%d)\n",
+ 					  __func__, old_entry));
+ 		}
+ 	}
+ 
+-	pPMKIDCache->BSSIDInfo[CacheIdx].Valid = TRUE;
++	WRITE_ONCE(pPMKIDCache->BSSIDInfo[CacheIdx].Valid, FALSE);
++#ifdef DOT11R_FT_SUPPORT
++	WRITE_ONCE(pAd->ApCfg.FtPeriodAtAdd[CacheIdx],
++		   READ_ONCE(pAd->ApCfg.MBSSID[apidx].PMKCachePeriod));
++#endif
+ 	pPMKIDCache->BSSIDInfo[CacheIdx].Mbssidx = apidx;
+ 	pPMKIDCache->BSSIDInfo[CacheIdx].is_ft = is_ft;
+ 	NdisGetSystemUpTime(&(pPMKIDCache->BSSIDInfo[CacheIdx].RefreshTime));
+ 	COPY_MAC_ADDR(&pPMKIDCache->BSSIDInfo[CacheIdx].MAC, pAddr);
+ 	NdisMoveMemory(&pPMKIDCache->BSSIDInfo[CacheIdx].PMKID, PMKID, LEN_PMKID);
+ 	NdisMoveMemory(&pPMKIDCache->BSSIDInfo[CacheIdx].PMK, PMK, pmk_len);
++	WRITE_ONCE(pPMKIDCache->BSSIDInfo[CacheIdx].Valid, TRUE);
++#ifdef DOT11R_FT_SUPPORT
++	NdisReleaseSpinLock(&pAd->ApCfg.FtCacheLock);
++#endif
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 			  "%s(): add "MACSTR" cache(%d) for ra%d\n",
+ 			  __func__, MAC2STR(pAddr), CacheIdx, apidx);
+@@ -1248,6 +1278,46 @@
+ }
+ 
+ 
++#ifdef DOT11R_FT_SUPPORT
++/* FT_EXPIRY_BEGIN */
++/* Identify only an associated, authorized FT STA on the same BSS.
++ * A miss includes detached and transitioning clients, not just offline ones.
++ */
++static BOOLEAN ft_cache_online(PRTMP_ADAPTER ad, unsigned int bss, const UCHAR *addr)
++{
++	unsigned int i;
++	struct wifi_dev *wdev;
++	BOOLEAN found = FALSE;
++
++	if (bss >= ad->ApCfg.BssidNum || !VALID_MBSS(ad, bss))
++		return FALSE;
++	wdev = &ad->ApCfg.MBSSID[bss].wdev;
++	NdisAcquireSpinLock(&ad->MacTabLock);
++	for (i = 0; i < MAX_LEN_OF_MAC_TABLE; i++) {
++		MAC_TABLE_ENTRY *sta = &ad->MacTab.Content[i];
++		STA_TR_ENTRY *tr;
++		UINT16 idx;
++
++		if (sta->wdev != wdev || !IS_FT_RSN_STA(sta) ||
++		    READ_ONCE(sta->Sst) != SST_ASSOC ||
++		    !MAC_ADDR_EQUAL(sta->Addr, addr))
++			continue;
++		idx = sta->tr_tb_idx;
++		if (!IS_TR_WCID_VALID(ad, idx))
++			continue;
++		tr = &ad->tr_ctl.tr_entry[idx];
++		if (tr->wdev == wdev && tr->wcid == sta->wcid &&
++		    READ_ONCE(tr->PortSecured) == WPA_802_1X_PORT_SECURED) {
++			found = TRUE;
++			break;
++		}
++	}
++	NdisReleaseSpinLock(&ad->MacTabLock);
++	return found;
++}
++/* FT_EXPIRY_END */
++#endif
++
+ VOID RTMPMaintainPMKIDCache(
+ 	IN RTMP_ADAPTER *pAd)
+ {
+@@ -1255,19 +1325,49 @@
+ 	ULONG Now;
+ 
+ 	for (i = 0; i < MAX_PMKID_COUNT; i++) {
+-		PAP_BSSID_INFO pBssInfo = &pAd->ApCfg.PMKIDCache.BSSIDInfo[i];
+-
+-		NdisGetSystemUpTime(&Now);
+-
+-		if ((pBssInfo->Valid)
+-			&& /*((Now - pBssInfo->RefreshTime) >= pMbss->PMKCachePeriod)*/
+-			(RTMP_TIME_AFTER(Now, (pBssInfo->RefreshTime + pAd->ApCfg.MBSSID[pBssInfo->Mbssidx].PMKCachePeriod)))) {
++		PAP_BSSID_INFO slot = &pAd->ApCfg.PMKIDCache.BSSIDInfo[i];
++		ULONG period;
++		UCHAR bss;
+ #ifdef DOT11R_FT_SUPPORT
+-			if (pBssInfo->is_ft)
+-				atomic_inc(&pAd->ApCfg.FtTab.diag.expired);
+-#endif
+-			RTMPDeletePMKIDCache(&pAd->ApCfg.PMKIDCache, pBssInfo->Mbssidx, i);
+-		}
++		BOOLEAN expired_ft = FALSE;
++		UCHAR addr[MAC_ADDR_LEN];
++#endif
++
++		if (!READ_ONCE(slot->Valid))
++			continue;
++#ifdef DOT11R_FT_SUPPORT
++		NdisAcquireSpinLock(&pAd->ApCfg.FtCacheLock);
++#endif
++		bss = READ_ONCE(slot->Mbssidx);
++		if (READ_ONCE(slot->Valid) && bss < MAX_BEACON_NUM) {
++			NdisGetSystemUpTime(&Now);
++			period = READ_ONCE(pAd->ApCfg.MBSSID[bss].PMKCachePeriod);
++#ifdef DOT11R_FT_SUPPORT
++			if (slot->is_ft && period > pAd->ApCfg.FtPeriodAtAdd[i])
++				period = pAd->ApCfg.FtPeriodAtAdd[i];
++#endif
++			if (RTMP_TIME_AFTER(Now, slot->RefreshTime + period)) {
++#ifdef DOT11R_FT_SUPPORT
++				expired_ft = slot->is_ft;
++				if (expired_ft)
++					COPY_MAC_ADDR(addr, slot->MAC);
++#endif
++				RTMPDeletePMKIDCache(&pAd->ApCfg.PMKIDCache, bss, i);
++			}
++		}
++#ifdef DOT11R_FT_SUPPORT
++		NdisReleaseSpinLock(&pAd->ApCfg.FtCacheLock);
++		/* No nested station/cache locks or slot pointers across the scan. */
++		if (expired_ft) {
++			struct ft_cache_stats *s = &pAd->ApCfg.FtTab.cache_stats;
++
++			atomic_inc(&pAd->ApCfg.FtTab.diag.expired);
++			if (ft_cache_online(pAd, bss, addr))
++				atomic_inc(&s->expired_online);
++			else
++				atomic_inc(&s->expired_other);
++		}
++#endif
+ 	}
+ }
+ 
+--- a/mt_wifi/embedded/common/ft.c
++++ b/mt_wifi/embedded/common/ft.c
+@@ -909,12 +909,14 @@
+ 	PFT_R1HK_ENTRY pEntry;
+ 
+ 	if (pAd->ApCfg.FtTab.FT_R1khEntryTabSize >= FT_R1KH_ENTRY_TABLE_SIZE) {
++		atomic_inc(&pAd->ApCfg.FtTab.cache_stats.r1_full);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "FT_R1khEntryTab full.\n");
+ 		return -1;
+ 	}
+ 
+ 	if (os_alloc_mem(pAd, (PUCHAR *)&pEntry, sizeof(FT_R1HK_ENTRY)) ==
+ 		NDIS_STATUS_FAILURE) {
++		atomic_inc(&pAd->ApCfg.FtTab.cache_stats.r1_nomem);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR, "Unable to alloc memory.\n");
+ 		return -1;
+ 	}
+@@ -944,6 +946,7 @@
+ 	if (pPmkR1Key != NULL)
+ 		NdisMoveMemory(pEntry->PmkR1Key, pPmkR1Key, 32);
+ 
++	NdisGetSystemUpTime(&pEntry->installed_at);
+ 	pEntry->KeyLifeTime = KeyLifeTime;
+ 	pEntry->RassocDeadline = RassocDeadline;
+ 	HashId = FT_R1KH_HASH_INDEX(pEntry->PmkR1Name);
+@@ -951,6 +954,7 @@
+ 	insertTailList(&pAd->ApCfg.FtTab.FT_R1khEntryTab[HashId],
+ 				   (RT_LIST_ENTRY *)pEntry);
+ 	pAd->ApCfg.FtTab.FT_R1khEntryTabSize++;
++	atomic_inc(&pAd->ApCfg.FtTab.cache_stats.r1_added);
+ 	RTMP_SEM_UNLOCK(&(pAd->ApCfg.FtTab.FT_R1khEntryTabLock));
+ 	return 0;
+ }
+@@ -1445,6 +1449,20 @@
+ 		pEntry = (PFT_R1HK_ENTRY)(pFtTab->FT_R1khEntryTab[HashIdx].pHead);
+ 
+ 		while (pEntry != NULL) {
++			/* Measure the PSK deadline under the existing lock. The
++			 * enterprise path below also disconnects the station and
++			 * must not be reused to time out a PSK session.
++			 */
++			if (IS_AKM_FT_WPA2PSK(pEntry->AKMMap) &&
++			    !IS_AKM_FT_WPA2(pEntry->AKMMap) && !pEntry->age_recorded) {
++				ULONG now;
++
++				NdisGetSystemUpTime(&now);
++				if ((now - pEntry->installed_at) / OS_HZ >= pEntry->KeyLifeTime) {
++					pEntry->age_recorded = TRUE;
++					atomic_inc(&pFtTab->cache_stats.r1_psk_due);
++				}
++			}
+ 			if ((IS_AKM_FT_WPA2(pEntry->AKMMap))
+ 				&& (pEntry->KeyLifeTime--) == 0) {
+ 				PFT_R1HK_ENTRY pEntryTmp;
+@@ -1480,6 +1498,7 @@
+ 							 (RT_LIST_ENTRY *)pEntry);
+ 				os_free_mem(pEntry);
+ 				pFtTab->FT_R1khEntryTabSize--;
++				atomic_inc(&pFtTab->cache_stats.r1_expired);
+ 				pEntry = pEntryTmp;
+ 			} else
+ 				pEntry = pEntry->pNext;
+@@ -1927,6 +1946,7 @@
+ 			(RTMPEqualMemory(pEntry->FT_PMK_R1_NAME,
+ 							 pR1hkEntry->PmkR1Name, LEN_PMK_NAME) == FALSE)) {
+ 
++			atomic_inc(&pAd->ApCfg.FtTab.cache_stats.target_miss);
+ 			if (pEntry->FT_R1kh_CacheMiss_Times <= FT_R1KH_CACHE_MISS_THRESHOLD) {
+ 			FT_KDP_EVT_KEY_ELM EvtKeyReq;
+ 
+@@ -2022,7 +2042,8 @@
+ 			return FT_STATUS_CODE_INVALID_PMKID;
+ 		}
+ 		/* YF_TIE */
+-		pR1hkEntry->AKMMap = pEntry->SecConfig.AKMMap;
++		atomic_inc(&pAd->ApCfg.FtTab.cache_stats.target_hit);
++	pR1hkEntry->AKMMap = pEntry->SecConfig.AKMMap;
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,
+ 			"WCID%d AKMAP update the %u to %u\n",
+ 			pEntry->wcid, pR1hkEntry->AKMMap, pEntry->SecConfig.AKMMap);
+--- a/mt_wifi/embedded/common/rtmp_init.c
++++ b/mt_wifi/embedded/common/rtmp_init.c
+@@ -688,6 +688,11 @@
+ #endif /*RATE_PRIOR_SUPPORT*/
+ 	entrytb_aid_bitmap_free(&pAd->MacTab.aid_info);
+ 	NdisFreeSpinLock(&pAd->MacTabLock);
++#if defined(CONFIG_AP_SUPPORT) && defined(DOT1X_SUPPORT) && defined(DOT11R_FT_SUPPORT)
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
++		NdisFreeSpinLock(&pAd->ApCfg.FtCacheLock);
++	}
++#endif
+ #ifdef CONFIG_AP_SUPPORT
+ 	IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
+ #ifdef BAND_STEERING
+@@ -1304,9 +1309,9 @@
+ 
+ #ifdef R1KH_HARD_RETRY /* yiwei no give up! */
+ 			/* profile already set to 120to prevent PMK is delete on DUT */
+-			mbss->PMKCachePeriod = (120 * 60 * OS_HZ); /* unit : tick(default: 120 minute)*/
++			mtk_pmk_set_period(mbss, 120UL * 60 * OS_HZ); /* unit : tick(default: 120 minute)*/
+ #else /* R1KH_HARD_RETRY */
+-			mbss->PMKCachePeriod = (10 * 60 * OS_HZ); /* unit : tick(default: 10 minute)*/
++			mtk_pmk_set_period(mbss, 10UL * 60 * OS_HZ); /* unit : tick(default: 10 minute)*/
+ #endif /* !R1KH_HARD_RETRY */
+ #ifdef DFS_VENDOR10_CUSTOM_FEATURE
+ 			SET_V10_OLD_CHNL_VALID((&mbss->wdev), FALSE);
+@@ -1504,6 +1509,9 @@
+ #ifdef DOT1X_SUPPORT
+ 		/* PMK cache setting*/
+ 		NdisZeroMemory(&pAd->ApCfg.PMKIDCache, sizeof(NDIS_AP_802_11_PMKID));
++#ifdef DOT11R_FT_SUPPORT
++		NdisAllocateSpinLock(pAd, &pAd->ApCfg.FtCacheLock);
++#endif
+ #endif /* DOT1X_SUPPORT */
+ 		pAd->ApCfg.DtimCount  = 0;
+ 		pAd->ApCfg.DtimPeriod = DEFAULT_DTIM_PERIOD;
+--- a/mt_wifi/embedded/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_auth.c
+@@ -1135,7 +1135,7 @@
+ 				pEntry->SecConfig.sae_cap.gen_pwe_method = pMbss->wdev.SecConfig.sae_cap.gen_pwe_method;
+ 				if (sae_get_pmk_cache(&pAd->SaeCfg, pAuth_info->addr1,
+ 							pAuth_info->addr2, pmkid, NULL)) {
+-					RTMPAddPMKIDCache(&pAd->ApCfg.PMKIDCache,
++					RTMPAddPMKIDCache(pAd,
+ 							  apidx,
+ 							  pEntry->Addr,
+ 							  pmkid,
+--- a/mt_wifi/embedded/include/ft_cmm.h
++++ b/mt_wifi/embedded/include/ft_cmm.h
+@@ -248,6 +248,8 @@
+ 	struct __FT_R1KH_ENTRY *pNext;
+ 	UINT32 KeyLifeTime;
+ 	UINT32 RassocDeadline;
++	ULONG installed_at;
++	BOOLEAN age_recorded;
+ 	UINT32 AKMMap;
+ 	UINT8 PmkR0Name[16];
+ 	UINT8 PmkR1Name[16];
+@@ -274,7 +276,17 @@
+ 	atomic_t reply;
+ };
+ 
++/* Adapter counters only. Never include any STA or security data in output. */
++struct ft_cache_stats {
++	atomic_t r1_psk_due, rsp_installed;
++	atomic_t created, renewed, evicted;
++	atomic_t expired_online, expired_other;
++	atomic_t r1_added, r1_full, r1_nomem, r1_expired;
++	atomic_t target_miss, target_hit, source_due, rsp_zero, rsp_failed;
++};
++
+ typedef struct __FT_TAB {
++	struct ft_cache_stats cache_stats;
+ 	struct ft_diag_counters diag;
+ 	/* KDP. */
+ 	PVOID pFT_KDP_Ctrl_BK;
+--- a/mt_wifi/embedded/include/rtmp.h
++++ b/mt_wifi/embedded/include/rtmp.h
+@@ -3075,6 +3075,38 @@
+ 	UINT16 max_idle_period;		/* BSS Max Idle Period (unit: 1000 TUs) */
+ 	UINT8 max_idle_option;		/* BSS Max Idle option field */
+ } BSS_STRUCT;
++
++/* PMK_PERIOD_BEGIN */
++/* One unit internally (ticks), both fields kept in sync. Bound intervals
++ * to the signed half range even on a 32-bit target. Zero is never forever.
++ */
++static inline BOOLEAN mtk_pmk_parse_minutes(const char *s, ULONG *ticks)
++{
++	const ULONG max_minutes = 0x7fffffffUL / (60UL * OS_HZ);
++	ULONG minutes = 0;
++
++	if (!s || !*s)
++		return FALSE;
++	while (*s) {
++		unsigned int digit;
++
++		if (*s < '0' || *s > '9')
++			return FALSE;
++		digit = *s++ - '0';
++		if (minutes > (max_minutes - digit) / 10)
++			return FALSE;
++		minutes = minutes * 10 + digit;
++	}
++	*ticks = minutes * 60UL * OS_HZ;
++	return TRUE;
++}
++
++static inline void mtk_pmk_set_period(BSS_STRUCT *bss, ULONG ticks)
++{
++	WRITE_ONCE(bss->wdev.SecConfig.PMKCachePeriod, ticks);
++	WRITE_ONCE(bss->PMKCachePeriod, ticks);
++}
++/* PMK_PERIOD_END */
+ 
+ typedef struct _CHANNEL_SWITCH {
+ 	UCHAR	CHSWMode;
+@@ -5526,6 +5558,10 @@
+ 	ULONG MICFailureCounter;
+ 
+ 	NDIS_AP_802_11_PMKID PMKIDCache;
++#ifdef DOT11R_FT_SUPPORT
++	NDIS_SPIN_LOCK FtCacheLock;
++	ULONG FtPeriodAtAdd[MAX_PMKID_COUNT];
++#endif
+ 
+ 	RSSI_SAMPLE RssiSample;
+ 	ULONG NumOfAvgRssiSample;
+@@ -12354,7 +12390,7 @@
+ 	IN  ULONG		   Len);
+ 
+ INT RTMPAddPMKIDCache(
+-	IN NDIS_AP_802_11_PMKID *pPMKIDCache,
++	IN PRTMP_ADAPTER pAd,
+ 	IN INT apidx,
+ 	IN UCHAR *pAddr,
+ 	IN UCHAR *PMKID,
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -1669,6 +1669,49 @@
+ 	return TRUE;
+ }
+ 
++
++#ifdef CONFIG_AP_SUPPORT
++/* PMK_PROFILE_BEGIN */
++/* Parse the whole list before applying it. A single value covers all BSSes.
++ * Preserve empty-field errors instead of shifting values between profiles.
++ */
++static BOOLEAN mtk_pmk_read_profile(PRTMP_ADAPTER ad, char *list)
++{
++	ULONG ticks[MAX_BEACON_NUM];
++	UCHAR mapped[MAX_BEACON_NUM], seen[MAX_BEACON_NUM] = {0};
++	unsigned int count = 0, i, bss;
++	unsigned int n = ad->ApCfg.BssidNum;
++	char *next;
++
++	if (!list || !*list || !n || n > MAX_BEACON_NUM)
++		return FALSE;
++	do {
++		next = strchr(list, ';');
++		if (next)
++			*next++ = 0;
++		if (count >= n || !mtk_pmk_parse_minutes(list, &ticks[count]))
++			return FALSE;
++		count++;
++		list = next;
++	} while (list && *list);
++
++	if (count != 1 && count != n)
++		return FALSE;
++	for (i = 0; i < n; i++) {
++		bss = PF_TO_BSS_IDX(ad, i);
++		if (bss >= n || !VALID_MBSS(ad, bss) || seen[bss])
++			return FALSE;
++		seen[bss] = 1;
++		mapped[i] = bss;
++	}
++	for (i = 0; i < n; i++) {
++		bss = mapped[i];
++		mtk_pmk_set_period(&ad->ApCfg.MBSSID[bss], ticks[count == 1 ? 0 : i]);
++	}
++	return TRUE;
++}
++/* PMK_PROFILE_END */
++#endif
+ 
+ VOID ReadWPAParameterFromFile(
+ 	IN PRTMP_ADAPTER pAd,
+@@ -1766,30 +1809,10 @@
+ 			}
+ 		}
+ 
+-		/*PMKCachePeriod*/
+-		if (RTMPGetKeyParameter("PMKCachePeriod", tmpbuf, 255, pBuffer, TRUE)) {
+-			struct _SECURITY_CONFIG *pSecConfig = NULL;
+-
+-			for (apidx = 0, macptr = rstrtok(tmpbuf, ";"); macptr; macptr = rstrtok(NULL, ";"), apidx++) {
+-				ULONG value_interval;
+-
+-				pSecConfig = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, apidx)].wdev.SecConfig;
+-				value_interval = os_str_tol(macptr, 0, 10) * 60 * OS_HZ;
+-				pSecConfig->PMKCachePeriod = value_interval;
+-				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO, "I/F(%s%d) PMKCachePeriod=%ld\n",
+-						 INF_MBSSID_DEV_NAME, apidx, pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, apidx)].PMKCachePeriod);
+-			}
+-
+-			/* Apply to remaining MBSS*/
+-			if (apidx == 1) {
+-				for (apidx = 1; apidx < pAd->ApCfg.BssidNum; apidx++) {
+-					pSecConfig = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, apidx)].wdev.SecConfig;
+-					pSecConfig->PMKCachePeriod = pAd->ApCfg.MBSSID[0].wdev.SecConfig.PMKCachePeriod;
+-					MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO, "I/F(%s%d) PMKCachePeriod=%ld\n",
+-							 INF_MBSSID_DEV_NAME, apidx, pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, apidx)].PMKCachePeriod);
+-				}
+-			}
+-		}
++		if (RTMPGetKeyParameter("PMKCachePeriod", tmpbuf, 255, pBuffer, TRUE) &&
++		    !mtk_pmk_read_profile(pAd, tmpbuf))
++			MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_WARN,
++				 "Invalid PMKCachePeriod list, retaining current periods\n");
+ 
+ 		/*WPAPSK_KEY*/
+ 		for (apidx = 0; apidx < pAd->ApCfg.BssidNum; apidx++) {
+@@ -6721,7 +6744,7 @@
+ 			pUCipher = WPA_ExtractSuiteFromRSNIE(pEntry->RSN_IE, pEntry->RSNIE_Len, PAIRWISE_SUITE, &count);
+ 			pAkm = WPA_ExtractSuiteFromRSNIE(pEntry->RSN_IE, pEntry->RSNIE_Len, AKM_SUITE, &count);
+ 			/* Record the PMK-R0 related information */
+-			RTMPAddPMKIDCache(&pAd->ApCfg.PMKIDCache,
++			RTMPAddPMKIDCache(pAd,
+ 							  pEntry->func_tb_idx,
+ 							  pEntry->Addr,
+ 							  pEntry->FT_PMK_R0_NAME,
+@@ -6815,7 +6838,7 @@
+ 						RT_HMAC_SHA1(pSecConfig->PMK, pmk_len, PMK_key, 20, digest, SHA1_DIGEST_SIZE);
+ 				}
+ 
+-				RTMPAddPMKIDCache(&pAd->ApCfg.PMKIDCache,
++				RTMPAddPMKIDCache(pAd,
+ 						  pEntry->func_tb_idx,
+ 						  pSecConfig->Handshake.SAddr,
+ 						  digest,
+@@ -6844,7 +6867,7 @@
+ 									pEntry->SecConfig.owe.pmkid);
+ 
+ 					hex_dump("store pmkid:", pEntry->SecConfig.owe.pmkid, LEN_PMKID);
+-					RTMPAddPMKIDCache(&pAd->ApCfg.PMKIDCache,
++					RTMPAddPMKIDCache(pAd,
+ 							pEntry->func_tb_idx,
+ 							pEntry->Addr,
+ 							pEntry->SecConfig.owe.pmkid,

@@ -1,0 +1,119 @@
+Subject: [PATCH] mt_wifi: validate FT synchronization lifetime and account only completed installs
+
+--- a/mt_wifi/embedded/ap/ap_ftkd.c
++++ b/mt_wifi/embedded/ap/ap_ftkd.c
+@@ -819,6 +819,11 @@
+ 		hex_dump("R0KH_MAC", pEvtKeyRsp->R0KH_MAC, ETH_ALEN);
+ 		hex_dump("AKM Suite", pEvtKeyRsp->AkmSuite, 4);
+ #endif /* FT_KDP_DEBUG */
++		/* Never replace a live target record with a zero-lifetime response. */
++		if (!pEvtKeyRsp->KeyLifeTime) {
++			atomic_inc(&pAd->ApCfg.FtTab.cache_stats.rsp_zero);
++			return;
++		}
+ 		/*	Upon receiving a new PMK-R1 key for a STA, the target AP shall
+ 			delete the prior PMK-R1 SA and PTKSAs derived from the prior
+ 			PMK-R1 key */
+@@ -842,7 +847,7 @@
+ 					FT_KDP_WPA_NAME_MAX_SIZE, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_WARN);
+ 
+ 			/* assign the PMK-R1 key to FT kernel */
+-			FT_R1khEntryInsert(pAd,
++			if (FT_R1khEntryInsert(pAd,
+ 							   pEvtKeyRsp->KeyInfo.PMKR0Name,
+ 							   pEvtKeyRsp->PMKR1Name,
+ 							   pEvtKeyRsp->PMKR1,
+@@ -852,7 +857,11 @@
+ 							   pEvtKeyRsp->ReassocDeadline,
+ 							   (PUINT8)pEvtKeyRsp->KeyInfo.R0KHID,
+ 							   pEvtKeyRsp->KeyInfo.R0KHIDLen,
+-							   pEvtKeyRsp->MacAddr);
++							   pEvtKeyRsp->MacAddr) != 0) {
++				atomic_inc(&pAd->ApCfg.FtTab.cache_stats.rsp_failed);
++				return;
++			}
++			atomic_inc(&pAd->ApCfg.FtTab.cache_stats.rsp_installed);
+ 
+ 			/* YF_FT */
+ 			if (pEntry && ((pEntry->FT_R1kh_CacheMiss_Times > 0)
+--- a/mt_wifi/embedded/common/ft.c
++++ b/mt_wifi/embedded/common/ft.c
+@@ -1779,20 +1779,38 @@
+ 
+ ========================================================================
+ */
++/* FT_SOURCE_BEGIN */
++/* Only whole seconds can be represented in a synchronization response. */
++static UINT32 ft_source_remaining(PAP_BSSID_INFO slot, UINT32 bss,
++				  const UCHAR *addr, ULONG stamp, ULONG period)
++{
++	ULONG now, age;
++
++	NdisGetSystemUpTime(&now);
++	age = now - stamp;
++	if (age >= period || !READ_ONCE(slot->Valid) ||
++	    !READ_ONCE(slot->is_ft) || READ_ONCE(slot->Mbssidx) != bss ||
++	    !MAC_ADDR_EQUAL(slot->MAC, addr) || READ_ONCE(slot->RefreshTime) != stamp)
++		return 0;
++	return (period - age) / OS_HZ;
++}
++/* FT_SOURCE_END */
++
+ BOOLEAN FT_QueryKeyInfoForKDP(
+ 	IN	PRTMP_ADAPTER	pAd,
+ 	IN	UINT32			ApIdx,
+ 	OUT FT_KDP_EVT_KEY_ELM * pEvtKeyReq)
+ {
+ 	INT		CacheIdx;
+-	ULONG	Now;
+-	UINT32	alive_tick;
+-	INT		remain_time = 0;
++	ULONG stamp, period, configured;
++	UINT32 remain_time;
+ 	PAP_BSSID_INFO pkeyInfo;
+ 	PFT_R1HK_ENTRY pR1khEntry;
+ 	UCHAR OriPMKR1Name[FT_KDP_WPA_NAME_MAX_SIZE] = { 0 };
+ 	struct wifi_dev *pMbss_wdev;
+ 
++	if (ApIdx >= pAd->ApCfg.BssidNum || !VALID_MBSS(pAd, ApIdx))
++		return FALSE;
+ 	pMbss_wdev = &pAd->ApCfg.MBSSID[ApIdx].wdev;
+ 
+ 	/* Search PMK Cache */
+@@ -1806,6 +1824,15 @@
+ 	}
+ 
+ 	pkeyInfo = &pAd->ApCfg.PMKIDCache.BSSIDInfo[CacheIdx];
++	stamp = READ_ONCE(pkeyInfo->RefreshTime);
++	configured = READ_ONCE(pAd->ApCfg.MBSSID[ApIdx].PMKCachePeriod);
++	period = READ_ONCE(pAd->ApCfg.FtPeriodAtAdd[CacheIdx]);
++	if (configured < period)
++		period = configured;
++	if (!ft_source_remaining(pkeyInfo, ApIdx, pEvtKeyReq->MacAddr, stamp, period)) {
++		atomic_inc(&pAd->ApCfg.FtTab.cache_stats.source_due);
++		return FALSE;
++	}
+ 	/* Derive the PMK-R1 and PMK-R1-Name for this R1KH */
+ 	FT_DerivePMKR1(pkeyInfo->PMK,
+ 				   pkeyInfo->PMKID,
+@@ -1829,12 +1856,14 @@
+ 				   pEvtKeyReq->MacAddr,
+ 				   pEvtKeyReq->PMKR1,
+ 				   pEvtKeyReq->PMKR1Name);
+-	/* calculate the remaine time of PMKR0-Key */
+-	NdisGetSystemUpTime(&Now);
+-	alive_tick = Now - pkeyInfo->RefreshTime;
+-
+-	if (alive_tick < pAd->ApCfg.MBSSID[ApIdx].PMKCachePeriod)
+-		remain_time = (pAd->ApCfg.MBSSID[ApIdx].PMKCachePeriod - alive_tick) / OS_HZ;
++	/* Do not publish a reply from a replaced slot or a changed policy. */
++	remain_time = ft_source_remaining(pkeyInfo, ApIdx, pEvtKeyReq->MacAddr,
++					  stamp, period);
++	if (!remain_time ||
++	    configured != READ_ONCE(pAd->ApCfg.MBSSID[ApIdx].PMKCachePeriod)) {
++		atomic_inc(&pAd->ApCfg.FtTab.cache_stats.source_due);
++		return FALSE;
++	}
+ 
+ 	/* Assign KeyLifeTime and Reassociation Deadline */
+ 	pEvtKeyReq->KeyLifeTime = remain_time;
